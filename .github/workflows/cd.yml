@@ -1,0 +1,298 @@
+# CD: build and push the app image to GHCR, smoke-test it, then deploy to a server over SSH.
+#
+# Triggers: push to main, a v* tag, or a manual run. A manual run with `image_tag` skips the
+# build and redeploys that tag (rollback).
+#
+# All runtime configuration comes from the GitHub environment "production":
+#   secrets   -> NVIDIA_API_KEY, LANGFUSE_* keys/passwords/salts, DEPLOY_* SSH access
+#   variables -> TRIAGE_* settings, ports, Langfuse org/project names, DEPLOY_PATH/PORT
+# Fill them with scripts/sync-github-env.sh. Setup guide: README.md, "Put it online".
+# Without DEPLOY_HOST the deploy job only publishes the image and says so.
+
+name: CD
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Redeploy an existing image tag (e.g. sha-abc1234). Empty = build this commit."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cd-production
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and push image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.ref.outputs.image }}
+    steps:
+      - name: Resolve image name (GHCR needs lowercase)
+        id: name
+        run: echo "base=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/triage-hitl" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        if: inputs.image_tag == ''
+
+      - uses: docker/setup-buildx-action@v3
+        if: inputs.image_tag == ''
+
+      - uses: docker/login-action@v3
+        if: inputs.image_tag == ''
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        if: inputs.image_tag == ''
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.name.outputs.base }}
+          tags: |
+            type=sha,prefix=sha-,format=short
+            type=semver,pattern={{version}}
+            type=raw,value=latest,enable={{is_default_branch}}
+          labels: |
+            org.opencontainers.image.title=triage-hitl
+            org.opencontainers.image.description=AI ticket triage with live human-in-the-loop review
+
+      - uses: docker/build-push-action@v6
+        if: inputs.image_tag == ''
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: true
+          sbom: true
+
+      - name: Pick the image to deploy
+        id: ref
+        env:
+          BASE: ${{ steps.name.outputs.base }}
+          REQUESTED: ${{ inputs.image_tag }}
+        run: |
+          if [ -n "$REQUESTED" ]; then
+            case "$REQUESTED" in
+              *[!A-Za-z0-9._-]*) echo "::error::invalid image_tag"; exit 1 ;;
+            esac
+            tag="$REQUESTED"
+          else
+            tag="sha-${GITHUB_SHA::7}"
+          fi
+          echo "image=${BASE}:${tag}" >> "$GITHUB_OUTPUT"
+          echo "### Image: \`${BASE}:${tag}\`" >> "$GITHUB_STEP_SUMMARY"
+
+  smoke:
+    name: Smoke test image
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: build
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Run image with no secrets; /health and /review must answer
+        env:
+          IMAGE: ${{ needs.build.outputs.image }}
+        run: |
+          docker run -d --name app -p 8000:8000 "$IMAGE"
+          ok=""
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/health >/dev/null; then ok=1; break; fi
+            sleep 2
+          done
+          [ -n "$ok" ] || { docker logs app; exit 1; }
+          curl -fsS -o /dev/null http://127.0.0.1:8000/review
+          echo "health and review page OK"
+          docker rm -f app
+
+  deploy:
+    name: Deploy to production
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [build, smoke]
+    environment:
+      name: production
+      url: ${{ vars.APP_PUBLIC_URL }}
+    permissions:
+      contents: read
+      packages: read
+    env:
+      APP_IMAGE: ${{ needs.build.outputs.image }}
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+      DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
+      DEPLOY_PATH: ${{ vars.DEPLOY_PATH || 'triage-hitl' }}
+    steps:
+      - name: Check for a deploy target
+        id: target
+        run: |
+          if [ -z "$DEPLOY_HOST" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::DEPLOY_HOST is not set: image $APP_IMAGE is published to GHCR, no server deploy."
+            echo "No DEPLOY_HOST secret: image published only. See the README section Put it online." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.target.outputs.enabled == 'true'
+
+      - name: Render .env from the production environment
+        if: steps.target.outputs.enabled == 'true'
+        env:
+          # --- secrets ---
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
+          LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
+          LANGFUSE_DB_PASSWORD: ${{ secrets.LANGFUSE_DB_PASSWORD }}
+          LANGFUSE_NEXTAUTH_SECRET: ${{ secrets.LANGFUSE_NEXTAUTH_SECRET }}
+          LANGFUSE_SALT: ${{ secrets.LANGFUSE_SALT }}
+          LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${{ secrets.LANGFUSE_INIT_PROJECT_PUBLIC_KEY }}
+          LANGFUSE_INIT_PROJECT_SECRET_KEY: ${{ secrets.LANGFUSE_INIT_PROJECT_SECRET_KEY }}
+          LANGFUSE_INIT_USER_EMAIL: ${{ secrets.LANGFUSE_INIT_USER_EMAIL }}
+          LANGFUSE_INIT_USER_PASSWORD: ${{ secrets.LANGFUSE_INIT_USER_PASSWORD }}
+          # --- variables ---
+          TRIAGE_NIM_BASE_URL: ${{ vars.TRIAGE_NIM_BASE_URL }}
+          TRIAGE_NIM_MODEL: ${{ vars.TRIAGE_NIM_MODEL }}
+          TRIAGE_PROMPT_VERSION: ${{ vars.TRIAGE_PROMPT_VERSION }}
+          TRIAGE_CONFIDENCE_THRESHOLD: ${{ vars.TRIAGE_CONFIDENCE_THRESHOLD }}
+          TRIAGE_SEV1_CONFIDENCE_THRESHOLD: ${{ vars.TRIAGE_SEV1_CONFIDENCE_THRESHOLD }}
+          APP_PORT: ${{ vars.APP_PORT }}
+          APP_BIND: ${{ vars.APP_BIND }}
+          LANGFUSE_PORT: ${{ vars.LANGFUSE_PORT }}
+          LANGFUSE_BIND: ${{ vars.LANGFUSE_BIND }}
+          LANGFUSE_DB_USER: ${{ vars.LANGFUSE_DB_USER }}
+          LANGFUSE_DB_NAME: ${{ vars.LANGFUSE_DB_NAME }}
+          LANGFUSE_NEXTAUTH_URL: ${{ vars.LANGFUSE_NEXTAUTH_URL }}
+          LANGFUSE_INIT_ORG_ID: ${{ vars.LANGFUSE_INIT_ORG_ID }}
+          LANGFUSE_INIT_ORG_NAME: ${{ vars.LANGFUSE_INIT_ORG_NAME }}
+          LANGFUSE_INIT_PROJECT_ID: ${{ vars.LANGFUSE_INIT_PROJECT_ID }}
+          LANGFUSE_INIT_PROJECT_NAME: ${{ vars.LANGFUSE_INIT_PROJECT_NAME }}
+          LANGFUSE_INIT_USER_NAME: ${{ vars.LANGFUSE_INIT_USER_NAME }}
+        run: |
+          set -euo pipefail
+          required=(NVIDIA_API_KEY LANGFUSE_PUBLIC_KEY LANGFUSE_SECRET_KEY LANGFUSE_DB_PASSWORD
+                    LANGFUSE_NEXTAUTH_SECRET LANGFUSE_SALT LANGFUSE_NEXTAUTH_URL
+                    LANGFUSE_INIT_PROJECT_PUBLIC_KEY LANGFUSE_INIT_PROJECT_SECRET_KEY
+                    LANGFUSE_INIT_USER_EMAIL LANGFUSE_INIT_USER_PASSWORD)
+          optional=(TRIAGE_NIM_BASE_URL TRIAGE_NIM_MODEL TRIAGE_PROMPT_VERSION
+                    TRIAGE_CONFIDENCE_THRESHOLD TRIAGE_SEV1_CONFIDENCE_THRESHOLD
+                    APP_PORT APP_BIND LANGFUSE_PORT LANGFUSE_BIND LANGFUSE_DB_USER LANGFUSE_DB_NAME
+                    LANGFUSE_INIT_ORG_ID LANGFUSE_INIT_ORG_NAME LANGFUSE_INIT_PROJECT_ID
+                    LANGFUSE_INIT_PROJECT_NAME LANGFUSE_INIT_USER_NAME)
+          missing=()
+          demo=()
+          for name in "${required[@]}"; do
+            value="${!name:-}"
+            [ -n "$value" ] || missing+=("$name")
+            case "$value" in *local-demo*|*change-me*) demo+=("$name") ;; esac
+          done
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::error::Missing in environment 'production': ${missing[*]}"; exit 1
+          fi
+          if [ ${#demo[@]} -gt 0 ]; then
+            echo "::error::Local demo values must not reach production: ${demo[*]}"; exit 1
+          fi
+          if [ "$LANGFUSE_PUBLIC_KEY" != "$LANGFUSE_INIT_PROJECT_PUBLIC_KEY" ] \
+             || [ "$LANGFUSE_SECRET_KEY" != "$LANGFUSE_INIT_PROJECT_SECRET_KEY" ]; then
+            echo "::warning::LANGFUSE_*_KEY differ from LANGFUSE_INIT_PROJECT_*_KEY; tracing works only if the keys exist in Langfuse."
+          fi
+          umask 077
+          {
+            printf 'APP_IMAGE=%s\n' "$APP_IMAGE"
+            for name in "${required[@]}" "${optional[@]}"; do
+              value="${!name:-}"
+              [ -n "$value" ] && printf '%s=%s\n' "$name" "$value"
+            done
+          } > deploy/.env
+          echo "rendered $(wc -l < deploy/.env) settings (values hidden)"
+
+      - name: Configure SSH
+        if: steps.target.outputs.enabled == 'true'
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          [ -n "$DEPLOY_USER" ] || { echo "::error::DEPLOY_USER secret is missing"; exit 1; }
+          [ -n "$DEPLOY_SSH_KEY" ] || { echo "::error::DEPLOY_SSH_KEY secret is missing"; exit 1; }
+          [ -n "$DEPLOY_SSH_KNOWN_HOSTS" ] || {
+            echo "::error::DEPLOY_SSH_KNOWN_HOSTS secret is missing (output of: ssh-keyscan -p <port> <host>)"; exit 1; }
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$DEPLOY_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Copy stack to server
+        if: steps.target.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+          SSH=(ssh -i ~/.ssh/deploy_key -p "$DEPLOY_PORT" -o StrictHostKeyChecking=yes "$DEPLOY_USER@$DEPLOY_HOST")
+          "${SSH[@]}" "mkdir -p -- \"$DEPLOY_PATH\" && chmod 700 -- \"$DEPLOY_PATH\""
+          scp -i ~/.ssh/deploy_key -P "$DEPLOY_PORT" -o StrictHostKeyChecking=yes \
+            deploy/docker-compose.prod.yml deploy/.env \
+            "$DEPLOY_USER@$DEPLOY_HOST:$DEPLOY_PATH/"
+          "${SSH[@]}" "chmod 600 -- \"$DEPLOY_PATH/.env\""
+
+      - name: Pull and restart
+        if: steps.target.outputs.enabled == 'true'
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          SSH=(ssh -i ~/.ssh/deploy_key -p "$DEPLOY_PORT" -o StrictHostKeyChecking=yes "$DEPLOY_USER@$DEPLOY_HOST")
+          printf '%s' "$GHCR_TOKEN" | "${SSH[@]}" "docker login ghcr.io -u \"$GHCR_USER\" --password-stdin >/dev/null"
+          "${SSH[@]}" "cd -- \"$DEPLOY_PATH\" \
+            && docker compose -f docker-compose.prod.yml --env-file .env config --quiet \
+            && docker compose -f docker-compose.prod.yml --env-file .env pull \
+            && docker compose -f docker-compose.prod.yml --env-file .env up -d --remove-orphans \
+            && docker logout ghcr.io >/dev/null"
+
+      - name: Verify health on server
+        if: steps.target.outputs.enabled == 'true'
+        env:
+          APP_PORT: ${{ vars.APP_PORT || '8000' }}
+        run: |
+          set -euo pipefail
+          SSH=(ssh -i ~/.ssh/deploy_key -p "$DEPLOY_PORT" -o StrictHostKeyChecking=yes "$DEPLOY_USER@$DEPLOY_HOST")
+          for i in $(seq 1 45); do
+            if "${SSH[@]}" "curl -fsS http://127.0.0.1:$APP_PORT/health" >/dev/null 2>&1; then
+              echo "healthy: $APP_IMAGE"
+              echo "Deployed \`$APP_IMAGE\` to $DEPLOY_HOST" >> "$GITHUB_STEP_SUMMARY"
+              "${SSH[@]}" "docker image prune -f >/dev/null" || true
+              exit 0
+            fi
+            sleep 4
+          done
+          "${SSH[@]}" "cd -- \"$DEPLOY_PATH\" && docker compose -f docker-compose.prod.yml --env-file .env ps && docker compose -f docker-compose.prod.yml --env-file .env logs --tail 80 app" || true
+          echo "::error::app did not become healthy; roll back with: Run workflow -> image_tag = previous sha tag"
+          exit 1
+
+      - name: Remove local secrets
+        if: always()
+        run: rm -f deploy/.env ~/.ssh/deploy_key

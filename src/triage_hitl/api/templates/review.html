@@ -1,0 +1,242 @@
+{#- Review queue. Autoescape is on: ticket text is untrusted.
+    Live updates: EventSource on /review/stream. New cards are cloned from #card-tpl and
+    filled with textContent only (never innerHTML with data). -#}
+{%- macro card(v) -%}
+{%- set it = v.item if v else none -%}
+<article class="card" data-review-id="{{ it.id if it else '' }}">
+  <header>
+    <span class="sev" data-f="severity">{{ it.result.severity.value|upper if it else '' }}</span>
+    <h2 data-f="subject">{{ it.ticket.subject if it else '' }}</h2>
+  </header>
+  <p class="meta">
+    <span data-f="customer_id">{{ it.ticket.customer_id if it else '' }}</span>
+    &middot; <span class="tier" data-f="customer_tier">{{ it.ticket.customer_tier.value if it else '' }}</span>
+    &middot; ticket <span data-f="ticket_id">{{ it.ticket.id if it else '' }}</span>
+    &middot; <span data-f="created_at">{{ it.ticket.created_at.strftime('%Y-%m-%d %H:%M UTC') if it else '' }}</span>
+  </p>
+  <p class="body" data-f="body">{{ it.ticket.body if it else '' }}</p>
+
+  <section class="cols">
+    <div>
+      <h3>AI result</h3>
+      <dl class="ai">
+        <dt>Severity</dt><dd data-f="ai_severity">{{ it.result.severity.value|upper if it else '' }}</dd>
+        <dt>Category</dt><dd data-f="ai_category">{{ it.result.category.value if it else '' }}</dd>
+        <dt>Team</dt><dd data-f="ai_team">{{ it.result.team if it else '' }}</dd>
+        <dt>Confidence</dt><dd data-f="ai_confidence">{{ '%.2f'|format(it.result.confidence) if it else '' }}</dd>
+        <dt>Summary</dt><dd data-f="ai_summary">{{ it.result.summary if it else '' }}</dd>
+        <dt>Rationale</dt><dd data-f="ai_rationale">{{ it.result.rationale if it else '' }}</dd>
+      </dl>
+    </div>
+    <div>
+      <h3>Why review</h3>
+      <ul class="triggers" data-f="triggers">
+        {%- for h in (it.triggers if it else []) %}
+        <li><b>{{ h.trigger.value }}</b> <span>{{ h.reason }}</span></li>
+        {%- endfor %}
+      </ul>
+      <div data-f="similar_wrap"{% if not (v and v.similar) %} hidden{% endif %}>
+        <h3>Similar resolved tickets</h3>
+        <ul class="similar" data-f="similar">
+          {%- for s in (v.similar if v else []) %}
+          <li><b>{{ s.severity.value|upper }}</b> <span>{{ s.subject }}</span>
+            <small>{{ s.category.value }} / {{ s.team }} &middot; score {{ '%.2f'|format(s.score) }}</small></li>
+          {%- endfor %}
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <form method="post" action="{{ ('/review/' ~ (it.id|urlencode) ~ '/decision') if it else '' }}">
+    <label>Severity
+      <select name="severity">
+        {%- for s in severities %}
+        <option value="{{ s.value }}"{% if it and s == it.result.severity %} selected{% endif %}>{{ s.value|upper }}</option>
+        {%- endfor %}
+      </select>
+    </label>
+    <label>Category
+      <select name="category">
+        {%- for c in categories %}
+        <option value="{{ c.value }}"{% if it and c == it.result.category %} selected{% endif %}>{{ c.value }}</option>
+        {%- endfor %}
+      </select>
+    </label>
+    <label>Team <input name="team" value="{{ it.result.team if it else '' }}" required></label>
+    <label class="wide">Note <input name="notes" placeholder="optional"></label>
+    <div class="actions">
+      <button name="action" value="accept">Accept AI</button>
+      <button name="action" value="correct" class="secondary">Save correction</button>
+    </div>
+  </form>
+</article>
+{%- endmacro -%}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Review queue - Triage-HITL</title>
+<style>
+  :root { --fg:#1d2330; --muted:#5f6b7a; --line:#dde2ea; --bg:#f5f7fa; --accent:#2b5fd9; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color:var(--fg); background:var(--bg); }
+  .top { display:flex; align-items:center; gap:1rem; padding:.8rem 1.5rem; background:#fff; border-bottom:1px solid var(--line); }
+  .top h1 { font-size:1.15rem; margin:0; flex:1; }
+  .top a { color:var(--accent); }
+  #status { font-size:.85rem; color:var(--muted); }
+  #status::before { content:""; display:inline-block; width:.6rem; height:.6rem; border-radius:50%; background:#c33; margin-right:.35rem; }
+  #status.live::before { background:#2a9d55; }
+  main { max-width:980px; margin:1.5rem auto; padding:0 1rem; }
+  .empty { color:var(--muted); text-align:center; padding:2rem; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:8px; padding:1rem 1.25rem; margin-bottom:1rem; }
+  .card.fresh { animation: flash 1.5s ease-out; }
+  @keyframes flash { from { box-shadow:0 0 0 3px #f2c94c; } to { box-shadow:none; } }
+  .card header { display:flex; align-items:center; gap:.6rem; }
+  .card h2 { font-size:1.05rem; margin:0; }
+  .card h3 { font-size:.8rem; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:.8rem 0 .3rem; }
+  .sev { font-weight:700; font-size:.8rem; padding:.1rem .45rem; border-radius:4px; background:#e8ecf3; }
+  .meta { color:var(--muted); font-size:.85rem; margin:.3rem 0; }
+  .tier { font-weight:600; }
+  .body { white-space:pre-wrap; background:var(--bg); border-radius:6px; padding:.6rem .8rem; margin:.5rem 0; }
+  .cols { display:grid; grid-template-columns:1fr 1fr; gap:1.5rem; }
+  dl.ai { display:grid; grid-template-columns:max-content 1fr; gap:.15rem .8rem; margin:0; }
+  dl.ai dt { color:var(--muted); }
+  dl.ai dd { margin:0; }
+  ul.triggers, ul.similar { margin:0; padding-left:1.1rem; }
+  ul.triggers b { color:#a4412b; }
+  ul.similar small { color:var(--muted); display:block; }
+  form { display:flex; flex-wrap:wrap; gap:.6rem 1rem; align-items:flex-end; border-top:1px solid var(--line); margin-top:1rem; padding-top:.8rem; }
+  form label { display:flex; flex-direction:column; font-size:.8rem; color:var(--muted); }
+  form label.wide { flex:1; min-width:12rem; }
+  select, input { font:inherit; padding:.3rem .4rem; border:1px solid var(--line); border-radius:4px; }
+  .actions { display:flex; gap:.5rem; }
+  button { font:inherit; padding:.4rem .9rem; border-radius:4px; border:1px solid var(--accent); background:var(--accent); color:#fff; cursor:pointer; }
+  button.secondary { background:#fff; color:var(--accent); }
+  @media (max-width:700px) { .cols { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<div class="top">
+  <h1>Review queue (<span id="count">{{ views|length }}</span> pending)</h1>
+  <span id="status">offline</span>
+  <a href="/review/export.jsonl">Export labels</a>
+</div>
+<main>
+  <p class="empty" id="empty"{% if views %} hidden{% endif %}>Nothing to review.</p>
+  <div id="list">
+    {%- for v in views %}
+    {{ card(v) }}
+    {%- endfor %}
+  </div>
+</main>
+<template id="card-tpl">{{ card(none) }}</template>
+<script>
+(function () {
+  "use strict";
+  var list = document.getElementById("list");
+  var tpl = document.getElementById("card-tpl");
+
+  function upper(s) { return String(s).toUpperCase(); }
+  function fmtDate(s) {
+    var d = new Date(s);
+    return isNaN(d) ? String(s) : d.toISOString().slice(0, 16).replace("T", " ") + " UTC";
+  }
+  function setText(card, field, value) {
+    var el = card.querySelector('[data-f="' + field + '"]');
+    if (el) { el.textContent = value == null ? "" : String(value); }
+  }
+  function findCard(id) {
+    for (var i = 0; i < list.children.length; i++) {
+      if (list.children[i].dataset.reviewId === id) { return list.children[i]; }
+    }
+    return null;
+  }
+  function refreshCount() {
+    document.getElementById("count").textContent = String(list.children.length);
+    document.getElementById("empty").hidden = list.children.length > 0;
+  }
+  function li(strong, rest, small) {
+    var el = document.createElement("li");
+    var b = document.createElement("b");
+    b.textContent = strong;
+    var span = document.createElement("span");
+    span.textContent = rest;
+    el.appendChild(b);
+    el.appendChild(document.createTextNode(" "));
+    el.appendChild(span);
+    if (small) {
+      var sm = document.createElement("small");
+      sm.textContent = small;
+      el.appendChild(sm);
+    }
+    return el;
+  }
+
+  function buildCard(view) {
+    var item = view.item, t = item.ticket, r = item.result;
+    var card = tpl.content.firstElementChild.cloneNode(true);
+    card.dataset.reviewId = item.id;
+    setText(card, "severity", upper(r.severity));
+    setText(card, "subject", t.subject);
+    setText(card, "customer_id", t.customer_id);
+    setText(card, "customer_tier", t.customer_tier);
+    setText(card, "ticket_id", t.id);
+    setText(card, "created_at", fmtDate(t.created_at));
+    setText(card, "body", t.body);
+    setText(card, "ai_severity", upper(r.severity));
+    setText(card, "ai_category", r.category);
+    setText(card, "ai_team", r.team);
+    setText(card, "ai_confidence", Number(r.confidence).toFixed(2));
+    setText(card, "ai_summary", r.summary);
+    setText(card, "ai_rationale", r.rationale);
+
+    var triggers = card.querySelector('[data-f="triggers"]');
+    item.triggers.forEach(function (h) { triggers.appendChild(li(h.trigger, h.reason)); });
+
+    var similar = view.similar || [];
+    var simList = card.querySelector('[data-f="similar"]');
+    similar.forEach(function (s) {
+      simList.appendChild(li(upper(s.severity), s.subject,
+        s.category + " / " + s.team + " · score " + Number(s.score).toFixed(2)));
+    });
+    card.querySelector('[data-f="similar_wrap"]').hidden = similar.length === 0;
+
+    var form = card.querySelector("form");
+    form.action = "/review/" + encodeURIComponent(item.id) + "/decision";
+    form.elements.severity.value = r.severity;
+    form.elements.category.value = r.category;
+    form.elements.team.value = r.team;
+    return card;
+  }
+
+  function onCreated(ev) {
+    var view = JSON.parse(ev.data);
+    var card = buildCard(view);
+    var old = findCard(view.item.id);
+    if (old) {
+      list.replaceChild(card, old);
+    } else {
+      card.classList.add("fresh");
+      list.insertBefore(card, list.firstChild);
+    }
+    refreshCount();
+  }
+
+  function onResolved(ev) {
+    var data = JSON.parse(ev.data);
+    var card = findCard(data.review_id);
+    if (card) { card.remove(); refreshCount(); }
+  }
+
+  if (!("EventSource" in window)) { return; }
+  var status = document.getElementById("status");
+  var es = new EventSource("/review/stream");
+  es.onopen = function () { status.textContent = "live"; status.className = "live"; };
+  es.onerror = function () { status.textContent = "reconnecting"; status.className = ""; };
+  es.addEventListener("review.created", onCreated);
+  es.addEventListener("review.resolved", onResolved);
+})();
+</script>
+</body>
+</html>

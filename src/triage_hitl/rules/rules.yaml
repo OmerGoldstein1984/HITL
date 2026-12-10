@@ -1,0 +1,85 @@
+# Triage rules. Schema and semantics: src/triage_hitl/rules/engine.py.
+#
+# stage: pre  -> sees the ticket only (runs before the LLM)
+# stage: post -> also sees the AI result (category, and severity after pre floors/caps)
+# when: all listed conditions must hold; list values match any item.
+#   keywords_any (case-insensitive, whole words, subject + body), customer_tier,
+#   severity (post only), category (post only)
+# then: severity_floor, severity_cap, force_severity, require_human: "<reason>", tag
+# Several floors/caps/forces: the most severe value wins. A floor beats a conflicting cap.
+
+rules:
+  # --- pre -------------------------------------------------------------------
+  - id: outage-keywords
+    stage: pre
+    description: Outage language means a customer-facing outage until shown otherwise.
+    when:
+      keywords_any:
+        - down
+        - outage
+        - 500 error
+        - 500 errors
+        - cannot log in
+        - can't log in
+        - data not loading
+        - site unreachable
+    then:
+      severity_floor: sev1
+
+  - id: enterprise-tier
+    stage: pre
+    description: Enterprise tickets are never below SEV3.
+    when:
+      customer_tier: enterprise
+    then:
+      severity_floor: sev3
+      tag: enterprise
+
+  - id: noise-patterns
+    stage: pre
+    description: Questions and requests are noise; cap at SEV4 unless a floor applies.
+    when:
+      keywords_any:
+        - password reset
+        - how do i
+        - how to
+        - feature request
+    then:
+      severity_cap: sev4
+      tag: noise
+
+  # --- post ------------------------------------------------------------------
+  - id: enterprise-sev1-confirm
+    stage: post
+    description: A human confirms enterprise SEV1 before anyone is paged.
+    when:
+      customer_tier: enterprise
+      severity: sev1
+    then:
+      require_human: Enterprise SEV1 needs human confirmation before paging
+
+  - id: security-keywords
+    stage: post
+    description: Possible security incidents always go to a human.
+    when:
+      keywords_any:
+        - breach
+        - leaked
+        - unauthorized access
+        - vulnerability
+    then:
+      require_human: Security keyword found; a human must confirm the security category
+      tag: security
+
+  - id: data-loss-legal
+    stage: post
+    description: Data loss and legal mentions always go to a human.
+    when:
+      keywords_any:
+        - deleted data
+        - data loss
+        - gdpr
+        - lawyer
+        - lawsuit
+    then:
+      require_human: Data loss or legal mention needs human review

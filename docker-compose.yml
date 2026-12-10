@@ -1,0 +1,87 @@
+# Triage-HITL local stack: app + self-hosted Langfuse v2 + Langfuse's Postgres.
+#   cp .env.example .env && docker compose up --build
+#   docker compose exec app triage seed
+# App:      http://localhost:8000
+# Langfuse: http://localhost:3000  (login from LANGFUSE_INIT_USER_* in .env)
+
+name: triage-hitl
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: triage-hitl-app:local
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      TRIAGE_DB_PATH: /data/triage.db
+      # Inside the compose network Langfuse is reachable by service name.
+      LANGFUSE_HOST: http://langfuse:3000
+      # Default to the keys Langfuse creates on first boot, so tracing works out of the box.
+      # Set them to empty values in .env to run without tracing.
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY-pk-lf-local-demo}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY-sk-lf-local-demo}
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    volumes:
+      - app-data:/data
+    depends_on:
+      langfuse:
+        condition: service_healthy
+    restart: unless-stopped
+
+  langfuse:
+    # v2 = single container + Postgres. v3 needs ClickHouse, Redis and S3: avoid.
+    image: langfuse/langfuse:2.95.11
+    environment:
+      DATABASE_URL: postgresql://${LANGFUSE_DB_USER:-langfuse}:${LANGFUSE_DB_PASSWORD:-langfuse}@langfuse-db:5432/${LANGFUSE_DB_NAME:-langfuse}
+      NEXTAUTH_URL: ${LANGFUSE_NEXTAUTH_URL:-http://localhost:${LANGFUSE_PORT:-3000}}
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:-local-demo-nextauth-secret-change-me}
+      SALT: ${LANGFUSE_SALT:-local-demo-salt-change-me}
+      TELEMETRY_ENABLED: "false"
+      # Next.js binds to $HOSTNAME; Docker sets it to the container id, so pin it.
+      HOSTNAME: 0.0.0.0
+      PORT: "3000"
+      # Headless init: org, project, API keys and a user exist on first boot.
+      LANGFUSE_INIT_ORG_ID: ${LANGFUSE_INIT_ORG_ID:-triage-hitl-org}
+      LANGFUSE_INIT_ORG_NAME: ${LANGFUSE_INIT_ORG_NAME:-Triage-HITL}
+      LANGFUSE_INIT_PROJECT_ID: ${LANGFUSE_INIT_PROJECT_ID:-triage-hitl}
+      LANGFUSE_INIT_PROJECT_NAME: ${LANGFUSE_INIT_PROJECT_NAME:-triage-hitl}
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_INIT_PROJECT_PUBLIC_KEY:-pk-lf-local-demo}
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_INIT_PROJECT_SECRET_KEY:-sk-lf-local-demo}
+      LANGFUSE_INIT_USER_EMAIL: ${LANGFUSE_INIT_USER_EMAIL:-admin@example.com}
+      LANGFUSE_INIT_USER_NAME: ${LANGFUSE_INIT_USER_NAME:-admin}
+      LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_INIT_USER_PASSWORD:-local-demo-password}
+    ports:
+      - "${LANGFUSE_PORT:-3000}:3000"
+    depends_on:
+      langfuse-db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3000/api/public/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
+    restart: unless-stopped
+
+  langfuse-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${LANGFUSE_DB_USER:-langfuse}
+      POSTGRES_PASSWORD: ${LANGFUSE_DB_PASSWORD:-langfuse}
+      POSTGRES_DB: ${LANGFUSE_DB_NAME:-langfuse}
+    volumes:
+      - langfuse-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  app-data:
+  langfuse-db-data:

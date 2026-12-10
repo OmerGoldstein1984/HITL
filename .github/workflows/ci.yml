@@ -1,0 +1,130 @@
+# CI: lint, type-check, test, offline eval and image build on every push and PR.
+# Needs no secrets: tests and the mock eval never call NVIDIA NIM or Langfuse.
+
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+    tags-ignore: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_FROZEN: "1"
+  # Tests must never pick up real keys, even if someone adds them to the repo env.
+  NVIDIA_API_KEY: ""
+  LANGFUSE_PUBLIC_KEY: ""
+  LANGFUSE_SECRET_KEY: ""
+
+jobs:
+  lint:
+    name: Lint (ruff)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --frozen
+      - run: uv run ruff check --output-format=github .
+      - run: uv run ruff format --check .
+
+  typecheck:
+    name: Type-check (mypy --strict)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --frozen
+      - run: uv run mypy src
+
+  test:
+    name: Tests (pytest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --frozen
+      - name: Run tests (live tests excluded by pyproject addopts)
+        run: >-
+          uv run pytest -q
+          --cov=triage_hitl --cov-report=term-missing --cov-report=xml
+          --junitxml=pytest-report.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-reports
+          path: |
+            pytest-report.xml
+            coverage.xml
+          if-no-files-found: ignore
+
+  eval-mock:
+    name: Offline eval (mock + 3 judges)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --frozen
+      - name: Run mock eval over data/labeled.jsonl
+        run: uv run triage eval --mock --swarm 3
+      - name: Add metrics to the job summary
+        run: |
+          uv run python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, pathlib
+          report = json.loads(pathlib.Path("reports/latest.json").read_text(encoding="utf-8"))
+          metrics = report.get("metrics", report)
+          print("### Mock eval (keyword classifier, not the real model)\n")
+          print("| metric | value |\n|---|---|")
+          for key in ("severity_accuracy", "sev1_recall", "sev4_precision", "hitl_rate"):
+              print(f"| {key} | {metrics.get(key)} |")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eval-report
+          path: reports/latest.json
+
+  docker:
+    name: Docker build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [lint, typecheck, test]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build image (not pushed)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: triage-hitl-app:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test /health
+        run: |
+          docker run -d --name app -p 8000:8000 triage-hitl-app:ci
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/health; then echo; exit 0; fi
+            sleep 2
+          done
+          docker logs app
+          exit 1
