@@ -5,7 +5,7 @@ Support-escalation triage: rules -> TF-IDF enrichment -> NVIDIA NIM LLM (JSON, t
 
 ## State
 - All tasks T1–T14 done. Verification against `spec/SPEC.md`: 9 MET, 4 NOT MET, 2 NOT MEASURED (summary in `docs/PROJECT.md` section 12).
-- Gates (last run 2026-12-16): pytest 324 passed / 1 deselected (live), mypy strict clean (43 files), ruff check + format clean.
+- Gates (last run 2026-12-16): pytest 326 passed / 1 deselected (live), mypy strict clean (43 files), ruff check + format clean.
 - Docs: `README.md` (overview, setup, commands, going online), `docs/PROJECT.md` (full write-up: business, flow, code map, glossary, trade-offs), `docs/project.html` (visual one-pager). Old docs/, tasks/ and per-folder READMEs were removed on 2026-12-16.
 - 2026-12-16 cleanup: comments removed, one-line docstrings on key functions; deduped fail-safe (`agent/triage.py::fail_safe_result`), confidence threshold (`Settings.threshold_for`), UTC helper (`models.as_utc`), prompt loading + JSON extraction (`agent/prompting.py`); CLI dispatch simplified.
 - Last fixes: `triage run` default input -> `data/seed/stream.jsonl`; `.env.example` blank-key comment (503); `seed --help` text.

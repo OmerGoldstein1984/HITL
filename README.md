@@ -45,7 +45,7 @@ flowchart LR
 
 ## Tech stack
 
-Python 3.12 · FastAPI · Pydantic v2 · SQLModel/SQLite · NVIDIA NIM (OpenAI-compatible API) · Langfuse v2 tracing · Server-Sent Events · Typer CLI · Docker Compose · GitHub Actions CI/CD · pytest (324 tests) · mypy strict · ruff.
+Python 3.12 · FastAPI · Pydantic v2 · SQLModel/SQLite · NVIDIA NIM (OpenAI-compatible API) · Langfuse v2 tracing · Server-Sent Events · Typer CLI · Docker Compose · GitHub Actions CI/CD · pytest (326 tests) · mypy strict · ruff.
 
 ## Run it
 

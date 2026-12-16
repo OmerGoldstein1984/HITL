@@ -37,7 +37,7 @@ Reading is easier once you have seen it work.
 
 ```bash
 uv sync
-uv run pytest -q                         # 324 passed
+uv run pytest -q                         # 326 passed
 uv run triage eval --mock --swarm 3      # prints metrics table, writes reports/latest.json
 uv run triage improve --mock             # prints proposals + accept/reject
 ```
@@ -67,9 +67,9 @@ Read: [pipeline.py](../src/triage_hitl/pipeline.py), top to bottom.
 2. `TicketIn.to_ticket` fills defaults (id, tier, time).
 3. `page_blockers` ([line 123](../src/triage_hitl/pipeline.py#L123)) returns the reasons **not** to page. An empty list means "page".
 4. `TriagePipeline.process` ([line 174](../src/triage_hitl/pipeline.py#L174)): read each `with trace.span(...)` block as one step. The order is pre-rules → enrich → `_classify` → post-rules + apply → hooks (gate) → `_maybe_page` → save → build `PipelineOutcome`.
-5. `_classify` ([line 255](../src/triage_hitl/pipeline.py#L255)) wraps the agent in `asyncio.wait_for(..., 15 s)`. A timeout returns `fail_safe_result`. The pipeline does not crash.
-6. `_run_hooks` ([line 269](../src/triage_hitl/pipeline.py#L269)): if a hook throws, the error becomes a `RULE` trigger. **Fail closed**: a crashed gate still blocks paging.
-7. `build_pipeline` ([line 348](../src/triage_hitl/pipeline.py#L348)) is the composition root. Real objects are wired here, and tests pass fakes through its keyword arguments.
+5. `_classify` ([line 256](../src/triage_hitl/pipeline.py#L256)) wraps the agent in `asyncio.wait_for(..., 15 s)`. A timeout or any unexpected classifier exception returns `fail_safe_result`. Only `NimConfigError` (missing API key) is re-raised, so the API can answer 503. The pipeline never crashes on a bad classifier.
+6. `_run_hooks` ([line 280](../src/triage_hitl/pipeline.py#L280)): if a hook throws, the error becomes a `RULE` trigger. **Fail closed**: a crashed gate still blocks paging.
+7. `build_pipeline` ([line 359](../src/triage_hitl/pipeline.py#L359)) is the composition root. Real objects are wired here, and tests pass fakes through its keyword arguments.
 
 Be able to say:
 - *"Paging has two independent locks. The gate creates triggers, and `page_blockers` re-checks confidence on its own. If you deleted the gate, low-confidence tickets would still not page."*
@@ -199,6 +199,7 @@ Be able to say: *"The AI proposes, the eval measures, a guard metric protects th
 | Walk me through a request. | `create_ticket` → `process`: pre, enrich, classify, post/apply, gate, page, save. Each step is a span. |
 | What if the LLM returns garbage? | `parse_output` fails → one retry with the error → `fail_safe_result`. `classify` in `agent/triage.py`. |
 | What if the LLM hangs? | A 15 s `wait_for` in `_classify`, then the fail-safe. SDK timeout 30 s with 2 retries as an outer bound. |
+| What if the classifier throws? | `_classify` catches it, logs it, and returns the fail-safe. A config error (no key) is the one exception that propagates, as a 503. |
 | How do you prevent false pages? | `page_blockers` requires no triggers, no AI flag, no rule demand, and confidence ≥ threshold. |
 | Two reviewers click at once? | Conditional UPDATE in `resolve`; the loser gets 409. |
 | How does the page update live? | Queue publishes on the `EventBus` → `ReviewService.stream` → SSE `/review/stream`. |
@@ -214,7 +215,7 @@ Be able to say: *"The AI proposes, the eval measures, a guard metric protects th
 
 1. **Trace by hand.** Pick 3 tickets from `data/seed/stream.jsonl`. Predict the pre-rules, the likely AI answer, the post-rules, the triggers and the page decision. Then check with `uv run triage run --input <file>` (requires a key) or by reading a test.
 2. **Change a rule live.** Add a pre-rule in `rules.yaml` that floors "payment failed" at SEV2. Run `uv run triage eval --mock` and explain the metric change.
-3. **Break it on purpose.** Make `MockClassifier.classify` return confidence 0.1 for every ticket. Run `uv run triage eval --mock` and explain why `paged` drops to 0 and `hitl_rate` jumps. Bonus: note that `_classify` catches only `TimeoutError`, because the real agent turns API errors into a fail-safe itself. Discuss whether the pipeline should also catch any exception.
+3. **Break it on purpose.** Make `MockClassifier.classify` return confidence 0.1 for every ticket. Run `uv run triage eval --mock` and explain why `paged` drops to 0 and `hitl_rate` jumps. Bonus: make it raise `RuntimeError` instead and explain why the ticket still gets a fail-safe result and is not paged (`_classify`, test `test_agent_exception_returns_fail_safe_and_does_not_page`).
 4. **Explain one test.** Open `test_pipeline_gate.py`, pick one test, and explain arrange / act / assert in 30 seconds.
 5. **Whiteboard.** Draw the map at the top of this file from memory in 2 minutes.
 6. **Explain kappa.** Without notes, explain why kappa beats raw agreement and why it is weighted here.

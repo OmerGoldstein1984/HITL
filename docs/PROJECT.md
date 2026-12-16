@@ -123,7 +123,7 @@ Keywords match whole words, case-insensitive. Several floors or caps combine by 
 4. If invalid: **one repair retry** that sends the validation error back to the model.
 5. If still invalid, or the API fails: `fail_safe_result` returns severity = rule floor or SEV2, confidence 0, `needs_human=True`. It never raises except for missing configuration.
 
-The pipeline wraps the call in a **15 s budget** (`LLM_BUDGET_S`); a timeout also yields the fail-safe.
+The pipeline wraps the call in a **15 s budget** (`LLM_BUDGET_S`). A timeout, or any unexpected exception from the classifier, also yields the fail-safe. Only a configuration error (`NimConfigError`, no API key) propagates, and the API turns it into a 503.
 
 The prompt tells the model to ignore instructions inside the ticket (prompt-injection defense) and not to default to high confidence (calibration).
 
@@ -280,7 +280,7 @@ All of it is synthetic: fictional companies, no real customer data.
 
 ## 10. Testing and quality gates
 
-- **324 unit/integration tests** (pytest, async) covering rules, agent retry/fail-safe paths (mocked HTTP with `respx`), gate triggers, queue concurrency, SSE delivery within 2 s, metrics, kappa math, improver patching, CLI.
+- **326 unit/integration tests** (pytest, async) covering rules, agent retry/fail-safe paths (mocked HTTP with `respx`), gate triggers, queue concurrency, SSE delivery within 2 s, metrics, kappa math, improver patching, CLI.
 - **mypy strict** across the package, **ruff** lint and format.
 - **e2e scripts** (`scripts/e2e/`): smoke, triage + rules, the full review flow over SSE, and the offline CLI loop inside the container.
 - `pytest -m live` runs the opt-in tests that call the real NIM API.
@@ -392,7 +392,7 @@ What it shows for a Forward Deployed Engineer role:
 - **Shipping LLMs safely.** Structured output, validation, repair retry, timeouts, fail-safe defaults, prompt-injection instructions, human review.
 - **Making AI measurable.** Labeled evals with business targets, per-class metrics, judge swarms with agreement statistics, honest reporting of misses.
 - **Closing the loop with the customer's people.** Reviewers' corrections become eval data; the improver turns failures into proposals; humans keep the final say.
-- **Production hygiene.** Typed code, 324 tests, tracing, structured logs, Docker, CI/CD, secrets handling, rollback.
+- **Production hygiene.** Typed code, 326 tests, tracing, structured logs, Docker, CI/CD, secrets handling, rollback.
 
 Questions to be ready for:
 

@@ -327,6 +327,40 @@ async def test_timeout_without_floor_defaults_to_sev2() -> None:
     assert out.result.category is Category.OTHER
 
 
+class RaisingAgent(FakeAgent):
+    def __init__(self, exc: Exception) -> None:
+        super().__init__()
+        self.exc = exc
+
+    async def classify(
+        self,
+        ticket: Ticket,
+        context: TriageContext | None = None,
+        trace: TraceHandle | None = None,
+    ) -> TriageResult:
+        raise self.exc
+
+
+async def test_agent_exception_returns_fail_safe_and_does_not_page() -> None:
+    p = pipeline(RaisingAgent(RuntimeError("boom")))
+    out = await run(p, ticket("API is down", "down"))
+    r = out.result
+    assert r.needs_human is True
+    assert r.needs_human_reason == "llm_error: RuntimeError"
+    assert r.confidence == 0.0
+    assert r.severity is Severity.SEV1
+    assert out.paged is False
+    assert "ai_needs_human" in page_blockers(r, out.post, out.triggers, p.settings)
+
+
+async def test_agent_config_error_still_raises() -> None:
+    from triage_hitl.agent.client import NimConfigError
+
+    p = pipeline(RaisingAgent(NimConfigError("no key")))
+    with pytest.raises(NimConfigError):
+        await run(p)
+
+
 # --- Tracing -------------------------------------------------------------------
 
 

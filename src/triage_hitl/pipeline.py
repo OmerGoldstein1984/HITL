@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Final, Protocol
 
 from pydantic import BaseModel, Field
 
+from triage_hitl.agent.client import NimConfigError
 from triage_hitl.agent.enrich import Enricher
 from triage_hitl.agent.triage import SimilarTicket, TriageContext, fail_safe_result
 from triage_hitl.models import (
@@ -265,6 +266,16 @@ class TriagePipeline:
                 extra={"ticket_id": ticket.id, "budget_s": self.llm_budget_s},
             )
             return fail_safe_result(ticket, context.pre, "llm_error: TimeoutError")
+        except NimConfigError:
+            raise
+        except Exception as exc:
+            log.exception(
+                "classifier failed",
+                extra={"ticket_id": ticket.id, "error_type": type(exc).__name__},
+            )
+            return fail_safe_result(
+                ticket, context.pre, f"llm_error: {type(exc).__name__}", str(exc)
+            )
 
     async def _run_hooks(
         self,
