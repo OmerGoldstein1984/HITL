@@ -1,10 +1,4 @@
-"""`triage run --input tickets.jsonl`: triage every ticket in a JSONL file.
-
-Each line is a `TicketIn` object (`subject`, `body`, `customer_id`, optional
-`customer_tier`, `id`, `source`, `created_at`). Stdout gets one JSON line per ticket,
-then one summary line; logs go to stderr. Exit code 1 if the file is missing, the LLM is
-not configured, or any line failed.
-"""
+"""`triage run --input tickets.jsonl`: triage every ticket in a JSONL file."""
 
 from __future__ import annotations
 
@@ -46,9 +40,7 @@ def _emit(payload: dict[str, Any]) -> None:
 
 
 async def run_file(path: Path, pipeline: TriagePipeline) -> dict[str, Any]:
-    """Process `path` line by line, printing outcomes. Returns the summary.
-
-    Raises `NimConfigError` (no point continuing without an LLM)."""
+    """Process `path` line by line, printing outcomes."""
     severities: Counter[str] = Counter()
     processed = errors = paged = review = 0
     with path.open(encoding="utf-8") as fh:

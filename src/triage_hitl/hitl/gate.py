@@ -1,21 +1,4 @@
-"""HITL gate: decides which triage results a human must review.
-
-`evaluate` is pure. `GateHook` is the pipeline's `ResultHook`: it evaluates, queues the
-ticket when any trigger fires, and returns the triggers (which also blocks paging).
-`build_pipeline` registers it automatically through `build_hook(settings, engine)`.
-
-Triggers, in this order (duplicates removed):
-
-1. `ai_flagged`     the model set `needs_human` (reason: its `needs_human_reason`).
-2. `low_confidence` AI confidence below `confidence_threshold`, or below
-                    `sev1_confidence_threshold` when the final severity is SEV1.
-3. `rule`           every `require_human` hit from the rules, reasons kept.
-4. `disagreement`   AI severity at least 2 levels below the rules' floor, or at least
-                    2 levels above the rules' cap.
-
-The pipeline already wraps all hooks in the `gate` span and records their triggers as
-its output, so the hook does not open a span of its own.
-"""
+"""HITL gate: decides which triage results a human must review."""
 
 from __future__ import annotations
 
@@ -25,7 +8,6 @@ from triage_hitl.hitl.queue import ReviewQueue
 from triage_hitl.models import (
     HitlTrigger,
     Settings,
-    Severity,
     Ticket,
     TriageResult,
     TriggerHit,
@@ -43,7 +25,6 @@ __all__ = ["DISAGREEMENT_GAP", "GateHook", "build_hook", "evaluate"]
 log = get_logger(__name__)
 
 DISAGREEMENT_GAP: Final = 2
-"""Severity levels between the AI and a rule floor/cap that count as disagreement."""
 
 _ORDER: Final = (
     HitlTrigger.AI_FLAGGED,
@@ -53,12 +34,6 @@ _ORDER: Final = (
 )
 
 
-def _threshold(final: TriageResult, settings: Settings) -> float:
-    if final.severity is Severity.SEV1:
-        return settings.sev1_confidence_threshold
-    return settings.confidence_threshold
-
-
 def _rule_ids(post: RuleOutcome) -> str:
     return ", ".join(post.applied_rules) or "unknown"
 
@@ -66,15 +41,14 @@ def _rule_ids(post: RuleOutcome) -> str:
 def evaluate(
     raw: TriageResult, final: TriageResult, post: RuleOutcome, settings: Settings
 ) -> list[TriggerHit]:
-    """HITL triggers for one ticket. `raw` is the AI result, `final` has rules applied,
-    `post` is the cumulative rule outcome. Empty list = no review needed."""
+    """Decide the HITL triggers for one ticket (AI flag, low confidence, rule, disagreement)."""
     hits: list[TriggerHit] = []
 
     if raw.needs_human:
         reason = (raw.needs_human_reason or "").strip() or "unspecified"
         hits.append(TriggerHit(trigger=HitlTrigger.AI_FLAGGED, reason=reason))
 
-    threshold = _threshold(final, settings)
+    threshold = settings.threshold_for(final.severity)
     if raw.confidence < threshold:
         hits.append(
             TriggerHit(
@@ -111,12 +85,12 @@ def evaluate(
         )
 
     unique = list(dict.fromkeys((h.trigger, h.reason) for h in hits))
-    unique.sort(key=lambda pair: _ORDER.index(pair[0]))  # stable: keeps order within a kind
+    unique.sort(key=lambda pair: _ORDER.index(pair[0]))
     return [TriggerHit(trigger=t, reason=r) for t, r in unique]
 
 
 class GateHook:
-    """`ResultHook` that evaluates the gate and queues tickets that need a human."""
+    """Pipeline hook: run the gate and enqueue the ticket for human review if any trigger fired."""
 
     def __init__(self, settings: Settings, queue: ReviewQueue | None) -> None:
         self.settings = settings
@@ -144,7 +118,6 @@ class GateHook:
         try:
             self.queue.enqueue(ticket, result, hits)
         except Exception:
-            # Keep the triggers: the ticket is still held back from paging.
             log.exception("review enqueue failed", extra={"ticket_id": ticket.id})
         return hits
 
@@ -153,5 +126,5 @@ class GateHook:
 
 
 def build_hook(settings: Settings, engine: Engine | None) -> GateHook:
-    """Factory used by `pipeline.default_hooks`. No engine: evaluate only, queue nothing."""
+    """Factory used by `pipeline.default_hooks`."""
     return GateHook(settings, ReviewQueue(engine) if engine is not None else None)

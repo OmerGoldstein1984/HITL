@@ -1,11 +1,4 @@
-"""Run every e2e script in order and print one summary.
-
-    docker compose up -d --build
-    python scripts/e2e/run_all.py            # all
-    python scripts/e2e/run_all.py 01 03      # only some
-
-Exit code: 0 if no case failed (skips are fine), 1 otherwise.
-"""
+"""Run every e2e script in order and print one summary."""
 
 from __future__ import annotations
 

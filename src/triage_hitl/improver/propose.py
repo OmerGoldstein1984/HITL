@@ -1,26 +1,4 @@
-"""Proposals: ask the LLM for prompt edits and rule patches, then measure each one.
-
-    proposer = LlmProposer(None, settings, tracer)      # or MockProposer()
-    eval_fn = make_eval_fn(records, settings, mock=False)
-    records = await generate_proposals(
-        summary, proposer=proposer, eval_fn=eval_fn,
-        rules_path=rules_path, prompts_dir=prompts_dir, prompt_version="v1",
-    )
-
-Two proposal kinds:
-
-- `prompt_edit`: the full text of a new prompt version file (`triage_v2.md`, ...).
-- `rule_change`: one add / modify / remove patch for `rules.yaml`.
-
-Every reply item is parsed on its own; an unparseable reply or item becomes a
-`rejected` record with the parse error, never an exception. Rule patches are loaded
-through `RuleEngine` before they are evaluated. Each valid proposal is evaluated alone
-against the baseline (current rules and prompt) on the labeled dataset, and is
-`accepted` only if it raises the target metric and does not lower SEV1 recall.
-
-Nothing here writes a source file: candidates are evaluated in memory. Writing is
-`commands.improve(..., apply=<id>)`, after a human picked the proposal.
-"""
+"""Proposals: ask the LLM for prompt edits and rule patches, then measure each one."""
 
 from __future__ import annotations
 
@@ -33,10 +11,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
-from functools import cache
-from importlib import resources
 from pathlib import Path
-from string import Template
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
 import openai
@@ -45,7 +20,8 @@ from openai import AsyncOpenAI
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from triage_hitl.agent.client import make_nim_client
-from triage_hitl.agent.triage import TriageAgent, parse_prompt
+from triage_hitl.agent.prompting import USER_MARKER, load_prompt_file, parse_prompt, strip_fences
+from triage_hitl.agent.triage import TriageAgent
 from triage_hitl.evals.metrics import EvalMetrics
 from triage_hitl.evals.runner import build_eval_pipeline, run_eval
 from triage_hitl.improver.analyze import FailureSummary, format_metrics, format_summary, headline
@@ -88,10 +64,8 @@ DEFAULT_TARGET: Final = "severity_accuracy"
 GUARD_METRIC: Final = "sev1_recall"
 DEFAULT_MAX_PROPOSALS: Final = 5
 _EPS: Final = 1e-9
-_USER_MARKER: Final = "<!-- user -->"
 _TEMPERATURE: Final = 0.0
 
-# Higher is better for all of these; `hitl_rate` is not a valid target.
 TARGET_METRICS: Final[tuple[str, ...]] = (
     "severity_accuracy",
     "category_accuracy",
@@ -100,7 +74,6 @@ TARGET_METRICS: Final[tuple[str, ...]] = (
     "sev4_precision",
 )
 
-# Placeholders a triage prompt's user part may use (see `agent.triage.render_messages`).
 PROMPT_PLACEHOLDERS: Final[tuple[str, ...]] = (
     "customer_tier",
     "source",
@@ -120,9 +93,6 @@ class PatchError(ValueError):
 
 class ProposerError(RuntimeError):
     """The proposer could not produce a reply (API failure)."""
-
-
-# --- Reply schema ------------------------------------------------------------
 
 
 class RulePatch(BaseModel):
@@ -160,8 +130,6 @@ class _Invalid:
 
 _Item = _RuleItem | _PromptItem | _Invalid
 
-_FENCE = re.compile(r"^\s*```[a-zA-Z0-9_-]*\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL)
-
 
 def _error(exc: BaseException) -> str:
     if isinstance(exc, ValidationError):
@@ -173,11 +141,8 @@ def _error(exc: BaseException) -> str:
 
 
 def parse_reply(text: str | None) -> list[_Item]:
-    """Parse the model reply. Never raises: bad parts become `_Invalid` items."""
-    raw = (text or "").strip()
-    fenced = _FENCE.match(raw)
-    if fenced:
-        raw = fenced.group(1).strip()
+    """Parse the model reply."""
+    raw = strip_fences(text)
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -205,9 +170,6 @@ def parse_reply(text: str | None) -> list[_Item]:
     return items
 
 
-# --- Rule patches ------------------------------------------------------------
-
-
 def rules_engine_from_text(text: str, source: str = "candidate rules.yaml") -> RuleEngine:
     """Load rules from text through `RuleEngine` (the same validation as the real file)."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -223,8 +185,6 @@ _ITEM_RE: Final = re.compile(r"^(?P<indent>\s*)- id:\s*['\"]?(?P<id>[^'\"\s#]+)"
 
 
 class _IndentDumper(yaml.SafeDumper):
-    """Indent block sequences under their key, like the hand-written rules.yaml."""
-
     def increase_indent(self, flow: bool = False, indentless: bool = False) -> None:
         super().increase_indent(flow, False)
 
@@ -235,7 +195,7 @@ _SCALAR_OK: Final = ("customer_tier", "severity", "category")
 def _dump_rule(rule: Rule, indent: str) -> list[str]:
     data = rule.model_dump(mode="json", exclude_none=True)
     when = data["when"]
-    for key in _SCALAR_OK:  # the engine accepts a scalar for these; keep one-item lists short
+    for key in _SCALAR_OK:
         if isinstance(when.get(key), list) and len(when[key]) == 1:
             when[key] = when[key][0]
     text = yaml.dump(
@@ -251,7 +211,6 @@ def _dump_rule(rule: Rule, indent: str) -> list[str]:
 
 
 def _blocks(lines: list[str]) -> dict[str, tuple[int, int, str]]:
-    """Rule id -> (first line, end line exclusive, indent), trailing blanks/comments cut."""
     starts = []
     for i, line in enumerate(lines):
         m = _ITEM_RE.match(line)
@@ -269,11 +228,7 @@ def _blocks(lines: list[str]) -> dict[str, tuple[int, int, str]]:
 
 
 def apply_rule_patch(rules_text: str, patch: RulePatch) -> str:
-    """Return the patched `rules.yaml` text, keeping comments and layout where possible.
-
-    Raises `PatchError` if the patch does not fit the file, or the result fails
-    `RuleEngine` validation.
-    """
+    """Return rules.yaml text with one rule added/replaced/removed, keeping layout."""
     try:
         current = rules_engine_from_text(rules_text, "current rules.yaml")
     except RuleConfigError as exc:
@@ -301,7 +256,7 @@ def apply_rule_patch(rules_text: str, patch: RulePatch) -> str:
     if lines and not lines[-1].endswith("\n"):
         lines[-1] += "\n"
     blocks = _blocks(lines)
-    if sorted(blocks) != sorted(ids):  # unusual layout: re-dump the whole file
+    if sorted(blocks) != sorted(ids):
         rules = [r for r in current.rules if r.id != patch.rule_id or patch.op == "modify"]
         out_rules = [new_rule if r.id == patch.rule_id and new_rule else r for r in rules]
         if patch.op == "add" and new_rule is not None:
@@ -319,7 +274,7 @@ def apply_rule_patch(rules_text: str, patch: RulePatch) -> str:
             lines[start:end] = _dump_rule(new_rule, indent)
         else:
             if end < len(lines) and not lines[end].strip():
-                end += 1  # drop the blank line after the removed rule too
+                end += 1
             del lines[start:end]
         new_text = "".join(lines)
 
@@ -328,9 +283,6 @@ def apply_rule_patch(rules_text: str, patch: RulePatch) -> str:
     except RuleConfigError as exc:
         raise PatchError(f"patched rules are invalid: {exc}") from exc
     return new_text
-
-
-# --- Prompt candidates -------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -356,9 +308,6 @@ def validate_prompt(version: str, content: str, prompts_dir: Path, current: str)
         raise PatchError(f"prompt user part lacks placeholders: {', '.join(sorted(missing))}")
 
 
-# --- Evaluation --------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class Candidate:
     """What to evaluate: the full rules text, and optionally a prompt version."""
@@ -377,11 +326,7 @@ def make_eval_fn(
     mock: bool,
     concurrency: int = 4,
 ) -> EvalFn:
-    """Evaluate a candidate with `evals.runner` (no DB writes, nothing queued).
-
-    With `mock=True` the keyword `MockClassifier` is used: it ignores the prompt, so
-    prompt candidates measure the same as the baseline.
-    """
+    """Evaluate a candidate with `evals.runner` (no DB writes, nothing queued)."""
 
     async def evaluate(candidate: Candidate) -> EvalMetrics:
         pipeline = build_eval_pipeline(settings, mock=mock)
@@ -405,7 +350,7 @@ def decide(
     after: dict[str, float | None],
     target: str = DEFAULT_TARGET,
 ) -> tuple[Literal["accepted", "rejected"], str]:
-    """Accept only if `target` rises and SEV1 recall does not fall."""
+    """Accept a proposal only if the target metric improves and SEV1 recall does not drop."""
     b_guard, a_guard = before.get(GUARD_METRIC), after.get(GUARD_METRIC)
     if b_guard is not None and (a_guard is None or a_guard < b_guard - _EPS):
         shown = "n/a" if a_guard is None else f"{a_guard:.3f}"
@@ -419,9 +364,6 @@ def decide(
         f"{b_guard:.3f} -> {a_guard:.3f}" if b_guard is not None and a_guard is not None else "n/a"
     )
     return "accepted", f"improves {target} {b:.3f} -> {a:.3f}; {GUARD_METRIC} {guard}"
-
-
-# --- Records -----------------------------------------------------------------
 
 
 ProposalKind = Literal["rule_change", "prompt_edit", "invalid"]
@@ -441,7 +383,7 @@ class ProposalRecord(BaseModel):
     target_metric: str
     before: dict[str, float | None]
     after: dict[str, float | None] | None
-    base_sha256: str | None  # hash of the target file the diff is against
+    base_sha256: str | None
     new_content: str | None
     rule_patch: RulePatch | None = None
     prompt_version: str | None = None
@@ -449,7 +391,7 @@ class ProposalRecord(BaseModel):
     mock: bool
     created_at: datetime
     applied_at: datetime | None = None
-    raw: str | None = None  # the offending reply part, for invalid proposals
+    raw: str | None = None
 
 
 def sha256_text(text: str) -> str:
@@ -467,9 +409,6 @@ def unified_diff(old: str, new: str, old_name: str, new_name: str) -> str:
     )
 
 
-# --- Proposers ---------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class ProposeRequest:
     summary: FailureSummary
@@ -481,22 +420,12 @@ class ProposeRequest:
 
 class Proposer(Protocol):
     async def propose(self, request: ProposeRequest) -> str:
-        """Return the raw JSON reply text. Raise `ProposerError` on API failure."""
+        """Return the raw JSON reply text."""
         ...
 
 
-@cache
-def _load_improver_prompt(version: str) -> tuple[Template, Template]:
-    name = f"improver_{version}.md"
-    text = resources.files("triage_hitl.agent").joinpath("prompts", name).read_text("utf-8")
-    system, sep, user = text.partition(_USER_MARKER)
-    if not sep:
-        raise ValueError(f"{name} has no {_USER_MARKER} separator")
-    return Template(system.strip()), Template(user.strip())
-
-
 def render_improver_messages(request: ProposeRequest) -> list[dict[str, str]]:
-    system, user = _load_improver_prompt(IMPROVER_PROMPT_VERSION)
+    system, user = load_prompt_file(f"improver_{IMPROVER_PROMPT_VERSION}.md")
     values = {
         "max_proposals": str(request.max_proposals),
         "prompt_version": request.prompt_version,
@@ -512,7 +441,7 @@ def render_improver_messages(request: ProposeRequest) -> list[dict[str, str]]:
 
 
 class LlmProposer:
-    """Proposals from NIM (JSON mode, temperature 0). One trace per call."""
+    """Proposals from NIM (JSON mode, temperature 0)."""
 
     def __init__(
         self,
@@ -602,12 +531,7 @@ call timing out is an outage, and "sales are down" is not.
 
 
 class MockProposer:
-    """Deterministic offline proposer for `triage improve --mock`. No network.
-
-    Proposes fixes for the clusters it recognizes in the summary (known T10 findings),
-    plus one change that lowers SEV1 recall and one prompt edit, so a demo shows both
-    accepted and rejected proposals. Replies in the same JSON as the LLM.
-    """
+    """Deterministic offline proposer for `triage improve --mock`."""
 
     async def propose(self, request: ProposeRequest) -> str:
         rules = {
@@ -700,7 +624,6 @@ class MockProposer:
             )
 
         if "free-tier-cap" not in rules:
-            # Deliberately unsafe: it trades SEV1 recall for fewer free-tier pages.
             proposals.append(
                 {
                     "kind": "rule_change",
@@ -723,7 +646,7 @@ class MockProposer:
                 }
             )
 
-        system, sep, user = request.prompt_text.partition(_USER_MARKER)
+        system, sep, user = request.prompt_text.partition(USER_MARKER)
         if sep:
             next_version = f"v{_version_number(request.prompt_version) + 1}"
             content = f"{system.rstrip()}\n\n{_MOCK_PROMPT_SECTION}\n{sep}{user}"
@@ -749,9 +672,6 @@ def _version_number(version: str) -> int:
     return int(m.group(1)) if m else 1
 
 
-# --- Orchestration -----------------------------------------------------------
-
-
 def _short(kind: str) -> str:
     return {"rule_change": "rule", "prompt_edit": "prompt"}.get(kind, "invalid")
 
@@ -768,7 +688,7 @@ async def generate_proposals(
     max_proposals: int = DEFAULT_MAX_PROPOSALS,
     mock: bool = False,
 ) -> list[ProposalRecord]:
-    """Ask for proposals, validate and evaluate each one. Writes no files."""
+    """Ask for fixes, validate each, re-run evals on it, and record accept/reject."""
     if target_metric not in TARGET_METRICS:
         raise ValueError(f"target metric must be one of {', '.join(TARGET_METRICS)}")
     rules_text = rules_path.read_text(encoding="utf-8")

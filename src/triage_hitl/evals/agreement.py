@@ -1,18 +1,4 @@
-"""Inter-rater agreement: pure functions, stdlib only.
-
-Raters are aligned sequences of labels (one label per item). Every function returns
-`None` when the statistic is undefined (no items, mismatched lengths are a
-`ValueError`), so an empty or lopsided run never crashes.
-
-Conventions for degenerate cases:
-
-- Cohen's kappa when the expected agreement is 1 (both raters always use the same
-  single class): observed agreement is then also 1, and kappa is reported as 1.0
-  (perfect agreement), not NaN.
-- Weighted kappa with one category, or zero expected weighted disagreement: same rule.
-- Fleiss' kappa ignores items with fewer than two ratings; it allows a different
-  number of ratings per item (invalid judge outputs are dropped).
-"""
+"""Inter-rater agreement: pure functions, stdlib only."""
 
 from __future__ import annotations
 
@@ -76,11 +62,7 @@ def weighted_kappa[H: Hashable](
     categories: Sequence[H],
     weights: Weights = "quadratic",
 ) -> float | None:
-    """Weighted Cohen's kappa for ordinal labels: 1 - sum(w*O) / sum(w*E).
-
-    `categories` gives the order. Disagreement weight between positions i and j is
-    |i-j|/(k-1) (linear) or its square (quadratic). Labels not in `categories` raise.
-    """
+    """Weighted Cohen's kappa for ordinal labels: 1 - sum(w*O) / sum(w*E)."""
     _check(a, b)
     n = len(a)
     if n == 0:
@@ -133,10 +115,7 @@ def item_agreement[H: Hashable](votes: Sequence[H | None]) -> float | None:
 
 
 def fleiss_kappa[H: Hashable](items: Sequence[Sequence[H | None]]) -> float | None:
-    """Fleiss' kappa over items, each a list of rater labels (None = missing).
-
-    Items with fewer than two ratings are skipped; ratings per item may vary.
-    """
+    """Fleiss' kappa over items, each a list of rater labels (None = missing)."""
     per_item: list[float] = []
     totals: Counter[H] = Counter()
     for votes in items:
@@ -160,10 +139,7 @@ def mean_pairwise[H: Hashable](
     raters: Sequence[Sequence[H | None]],
     stat: Literal["kappa", "agreement"] = "kappa",
 ) -> float | None:
-    """Mean Cohen's kappa (or percent agreement) over all rater pairs.
-
-    Each pair is compared on the items both labeled. Undefined pairs are skipped.
-    """
+    """Mean Cohen's kappa (or percent agreement) over all rater pairs."""
     values: list[float] = []
     for r1, r2 in combinations(raters, 2):
         x, y = pairs_without_none(r1, r2)

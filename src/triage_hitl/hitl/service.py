@@ -1,14 +1,4 @@
-"""Review service: what the review page and its API do, without FastAPI.
-
-    service = ReviewService(ReviewQueue(engine), enricher)
-    service.pending()                          # list[ReviewView], newest first
-    service.decide(review_id, DecisionIn(...)) # -> ResolvedReview; publishes review.resolved
-    service.export_jsonl()                     # labeled.jsonl text of every decision
-    async for msg in service.stream(bus): ...  # StreamMessage per bus event
-
-Similar tickets are not stored with a review item; they are looked up again from the
-resolved-ticket history (TF-IDF enrichment) when an item is shown.
-"""
+"""Review service: what the review page and its API do, without FastAPI."""
 
 from __future__ import annotations
 
@@ -54,11 +44,7 @@ DEFAULT_REVIEWER = "reviewer"
 
 
 class DecisionIn(BaseModel):
-    """A reviewer's decision as posted by the page (form) or an API client (JSON).
-
-    `accept` takes the AI result as is and ignores the other label fields. `correct`
-    uses the given fields; a field left empty keeps the AI value.
-    """
+    """A reviewer's decision as posted by the page (form) or an API client (JSON)."""
 
     action: Literal["accept", "correct"] = "correct"
     severity: Severity | None = None
@@ -109,17 +95,14 @@ class ReviewView(BaseModel):
 
 
 class StreamMessage(BaseModel):
-    """One SSE message: `event` is the bus event type, `data` its JSON payload.
-
-    `review.created` carries the full `ReviewView`; `review.resolved` only the ids.
-    """
+    """One SSE message: `event` is the bus event type, `data` its JSON payload."""
 
     event: str
     data: str
 
 
 class ReviewService:
-    """Business logic behind `/review`. Synchronous except for `stream`."""
+    """Business logic behind `/review`."""
 
     def __init__(
         self, queue: ReviewQueue, enricher: Enricher | None = None, similar_k: int = 3
@@ -133,7 +116,7 @@ class ReviewService:
             return []
         try:
             return self.enricher.similar(item.ticket, k=self.similar_k)
-        except Exception:  # similar tickets are a hint; never break the page
+        except Exception:
             log.exception("similar lookup failed", extra={"review_id": item.id})
             return []
 
@@ -149,7 +132,7 @@ class ReviewService:
         ]
 
     def decide(self, review_id: str, body: DecisionIn) -> ResolvedReview:
-        """Resolve one item. Raises `ReviewNotFoundError` / `ReviewAlreadyResolvedError`."""
+        """Apply a reviewer's accept/correct decision; 404 unknown, 409 already resolved."""
         item = self.queue.get(review_id)
         if item is None:
             raise ReviewNotFoundError(review_id)
@@ -160,7 +143,7 @@ class ReviewService:
         return ResolvedReview(item=resolved, decision=decision, resolved_at=decision.decided_at)
 
     def export_lines(self) -> Iterator[str]:
-        """One `labeled.jsonl` line (with newline) per decision, oldest first."""
+        """Export human decisions as labeled.jsonl lines to grow the eval set."""
         for row in self.queue.decisions():
             yield row.to_eval_record().model_dump_json() + "\n"
 
@@ -168,8 +151,7 @@ class ReviewService:
         return "".join(self.export_lines())
 
     async def message_for(self, event: ReviewEvent) -> StreamMessage:
-        """The SSE message for one bus event. A `review.created` whose item was
-        resolved (or vanished) meanwhile is sent as `review.resolved`."""
+        """The SSE message for one bus event."""
         if event.type == "review.created":
             view = await run_in_threadpool(self.view, event.review_id)
             if view is not None and view.item.status is ReviewStatus.PENDING:

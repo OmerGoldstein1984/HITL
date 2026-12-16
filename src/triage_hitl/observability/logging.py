@@ -1,10 +1,4 @@
-"""Structured logging: one JSON object per line, stdlib only.
-
-Usage:
-    configure_logging()                       # once, at process start
-    log = get_logger(__name__)
-    log.info("triaged", extra={"ticket_id": t.id, "trace_id": trace.id})
-"""
+"""Structured logging: one JSON object per line, stdlib only."""
 
 from __future__ import annotations
 
@@ -16,7 +10,6 @@ from typing import Any
 
 __all__ = ["JsonFormatter", "configure_logging", "get_logger"]
 
-# Attributes every LogRecord has. Anything else on a record came from `extra=`.
 _RESERVED = frozenset(
     vars(logging.LogRecord("", logging.INFO, "", 0, "", None, None)).keys()
     | {"message", "asctime", "taskName"}
@@ -46,7 +39,7 @@ class JsonFormatter(logging.Formatter):
 
 
 def configure_logging(level: str | int = "INFO", json: bool = True) -> None:
-    """Install one stderr handler on the root logger. Safe to call more than once."""
+    """Install one stderr handler on the root logger."""
     root = logging.getLogger()
     for handler in list(root.handlers):
         if getattr(handler, "_triage_hitl", False):

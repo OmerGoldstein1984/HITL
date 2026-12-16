@@ -1,11 +1,4 @@
-"""Deterministic generator for the synthetic seed files in `data/seed/`.
-
-    uv run python -m triage_hitl.seed.generate [OUT_DIR]   # default: <repo>/data/seed
-
-Writes `customers.json`, `history.jsonl` and `stream.jsonl`. Same output on every run
-(fixed RNG seed, fixed dates), so the committed files can be regenerated and diffed.
-All companies, people and incidents are invented.
-"""
+"""Deterministic generator for the synthetic seed files in `data/seed/`."""
 
 from __future__ import annotations
 
@@ -20,7 +13,6 @@ from typing import Any, Final
 RNG_SEED: Final = 9
 DEFAULT_OUT: Final = Path(__file__).resolve().parents[3] / "data" / "seed"
 
-# --- customers -----------------------------------------------------------------------
 
 CUSTOMERS: Final[list[tuple[str, str, str]]] = [
     ("cus_001", "Halcyon Freight Systems", "enterprise"),
@@ -49,12 +41,10 @@ ENTERPRISE: Final = [c for c, _, t in CUSTOMERS if t == "enterprise"]
 PAYING: Final = [c for c, _, t in CUSTOMERS if t != "free"]
 ALL: Final = [c for c, _, _ in CUSTOMERS]
 
-# --- history: recurring scenarios ---------------------------------------------------
-
 
 @dataclass(frozen=True)
 class Scenario:
-    """A recurring kind of ticket. `count` rows rotate through the text variants."""
+    """A recurring kind of ticket."""
 
     category: str
     team: str
@@ -67,7 +57,6 @@ class Scenario:
 
 
 SCENARIOS: Final[list[Scenario]] = [
-    # ---- sev1 singles
     Scenario(
         "security",
         "security",
@@ -105,7 +94,6 @@ SCENARIOS: Final[list[Scenario]] = [
             "and hotfix 7.4.1 shipped.",
         ),
     ),
-    # ---- sev2
     Scenario(
         "performance",
         "platform",
@@ -192,7 +180,6 @@ SCENARIOS: Final[list[Scenario]] = [
         ),
         customers=tuple(PAYING),
     ),
-    # ---- sev3
     Scenario(
         "bug",
         "data",
@@ -383,7 +370,6 @@ SCENARIOS: Final[list[Scenario]] = [
             "Notification scheduler timezone bug fixed.",
         ),
     ),
-    # ---- sev4
     Scenario(
         "how_to",
         "support",
@@ -550,8 +536,6 @@ SCENARIOS: Final[list[Scenario]] = [
         ("Logged request; SCIM is on the roadmap for enterprise plans.",),
     ),
 ]
-
-# --- history: incident clusters (near-duplicates of one incident) --------------------
 
 
 @dataclass(frozen=True)
@@ -735,9 +719,6 @@ CLUSTERS: Final[list[Cluster]] = [
 ]
 
 
-# --- builders ------------------------------------------------------------------------
-
-
 def _ts(day: datetime, rng: random.Random) -> str:
     stamp = day + timedelta(hours=rng.randint(7, 20), minutes=rng.randint(0, 59))
     return stamp.isoformat().replace("+00:00", "Z")
@@ -785,8 +766,6 @@ def build_history(rng: random.Random) -> list[dict[str, Any]]:
     return [{"id": f"hist_{n:04d}", **row} for n, row in enumerate(rows, start=1)]
 
 
-# --- stream: demo tickets, one deliberate HITL scenario each --------------------------
-
 OUTAGE, NOISE, SECURITY, LEGAL, ENT_SEV1, ENT_TIER = (
     "outage-keywords",
     "noise-patterns",
@@ -796,7 +775,6 @@ OUTAGE, NOISE, SECURITY, LEGAL, ENT_SEV1, ENT_TIER = (
     "enterprise-tier",
 )
 
-# (customer_id, subject, body, expected triggers, should page, rules expected, note)
 StreamSpec = tuple[str, str, str, list[str], bool, list[str], str]
 
 STREAM: Final[list[StreamSpec]] = [
@@ -1282,16 +1260,13 @@ def build_stream() -> list[dict[str, Any]]:
     return rows
 
 
-# --- main ------------------------------------------------------------------------------
-
-
 def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
     path.write_text(text, encoding="utf-8", newline="\n")
 
 
 def generate(out_dir: Path = DEFAULT_OUT) -> dict[str, int]:
-    """Write the three seed files into `out_dir`. Returns row counts per file."""
+    """Write the three seed files into `out_dir`."""
     out_dir.mkdir(parents=True, exist_ok=True)
     rng = random.Random(RNG_SEED)
     customers = build_customers()

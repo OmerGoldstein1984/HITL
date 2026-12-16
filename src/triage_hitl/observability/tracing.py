@@ -1,18 +1,4 @@
-"""One tracing API over Langfuse v2, with a no-op fallback.
-
-Langfuse errors never fail a triage: every SDK call goes through `_Guard`, which
-swallows the error and logs it once per exception type. Exceptions raised by the
-caller's own code inside a span are recorded (level ERROR) and re-raised.
-
-Usage:
-    tracer = get_tracer(settings)
-    with tracer.trace("triage", input=ticket.model_dump(mode="json")) as trace:
-        with trace.span("rules.pre", input=...) as span:
-            span.update(output=...)
-        with trace.generation("llm", model=..., input=messages) as gen:
-            gen.update(output=raw, usage={"input": 10, "output": 20})
-        trace.update(output=result.model_dump(mode="json"))
-"""
+"""Langfuse v2 tracing behind one small API, with a no-op fallback when keys are missing."""
 
 from __future__ import annotations
 
@@ -52,8 +38,6 @@ def _clean(**kwargs: Any) -> dict[str, Any]:
 
 
 class _Guard:
-    """Runs SDK calls; on failure returns None and logs once per exception type."""
-
     def __init__(self) -> None:
         self._seen: set[type[BaseException]] = set()
         self._lock = threading.Lock()
@@ -74,10 +58,6 @@ class _Guard:
                     type(exc).__name__,
                 )
             return None
-
-
-# --- Handles -----------------------------------------------------------------
-# A handle wraps one SDK object, or None in no-op mode or after an SDK failure.
 
 
 class _Observation:
@@ -109,7 +89,7 @@ class _Observation:
         input: Any = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> Iterator[SpanHandle]:
-        """Child span. Ends on exit; a raised exception is recorded and re-raised."""
+        """Child span."""
         handle = SpanHandle(
             self._child("span", name=name, input=input, metadata=metadata), self._guard
         )
@@ -126,7 +106,7 @@ class _Observation:
         model_parameters: Mapping[str, Any] | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> Iterator[GenerationHandle]:
-        """Child LLM generation. Same exit semantics as `span`."""
+        """Child LLM generation."""
         obs = self._child(
             "generation",
             name=name,
@@ -209,11 +189,8 @@ def _ending(handle: SpanHandle) -> Iterator[None]:
         handle._end()
 
 
-# --- Tracers -----------------------------------------------------------------
-
-
 class Tracer(Protocol):
-    """What callers depend on. Both LangfuseTracer and NoopTracer satisfy it."""
+    """What callers depend on."""
 
     def trace(
         self,
@@ -243,7 +220,7 @@ class LangfuseTracer:
         metadata: Mapping[str, Any] | None = None,
         tags: list[str] | None = None,
     ) -> Iterator[TraceHandle]:
-        """One trace. A raised exception is noted in trace metadata and re-raised."""
+        """One trace."""
         obs = self._guard.call(
             "trace",
             self._client.trace,
@@ -281,14 +258,11 @@ class NoopTracer:
         return None
 
 
-# --- Module-level instance ---------------------------------------------------
-
 _tracer: Tracer | None = None
 _tracer_lock = threading.Lock()
 
 
 def _make_langfuse_client(*, public_key: str, secret_key: str, host: str | None) -> Any:
-    """Build the real SDK client. Imported lazily; tests replace this function."""
     langfuse = importlib.import_module("langfuse")
     return langfuse.Langfuse(public_key=public_key, secret_key=secret_key, host=host)
 
@@ -312,7 +286,7 @@ def _build(settings: Settings) -> Tracer:
 
 
 def get_tracer(settings: Settings | None = None) -> Tracer:
-    """Process-wide tracer. The first call decides Langfuse vs no-op."""
+    """Process-wide tracer."""
     global _tracer
     with _tracer_lock:
         if _tracer is None:
@@ -321,7 +295,7 @@ def get_tracer(settings: Settings | None = None) -> Tracer:
 
 
 def flush_tracer() -> None:
-    """Send buffered events. Call on shutdown (FastAPI lifespan, end of CLI run)."""
+    """Send buffered events."""
     tracer = _tracer
     if tracer is not None:
         tracer.flush()

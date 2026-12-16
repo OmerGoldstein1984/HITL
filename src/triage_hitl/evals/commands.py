@@ -1,8 +1,4 @@
-"""`triage eval`: run the labeled dataset and write `reports/eval-<UTC>.json` + `latest.json`.
-
-Exit codes: 0 after a completed run, even if targets fail (it is a measurement);
-1 for a bad dataset, or a missing `NVIDIA_API_KEY` without `--mock`.
-"""
+"""`triage eval`: run the labeled dataset and write `reports/eval-<UTC>.json` + `latest.json`."""
 
 from __future__ import annotations
 
@@ -108,7 +104,7 @@ def _swarm_lines(sw: SwarmReport) -> list[str]:
     return lines
 
 
-def eval(  # the name is fixed by cli.py's dispatch
+def eval(
     dataset: Path,
     swarm: int,
     mock: bool,

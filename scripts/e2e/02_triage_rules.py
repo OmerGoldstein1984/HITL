@@ -1,11 +1,4 @@
-"""02 - Triage + rules: each case sends one ticket and checks what the rules force.
-
-The AI answer can vary, so these checks only assert what the rules make certain
-(rules.yaml), and print the AI part for you to read. Needs NVIDIA_API_KEY.
-Case T5 also needs the seed data:  docker compose exec app triage seed
-
-    python scripts/e2e/02_triage_rules.py
-"""
+"""02 - Triage + rules: each case sends one ticket and checks what the rules force."""
 
 from __future__ import annotations
 
@@ -21,7 +14,6 @@ def main() -> int:
         rep.skip("T*", "all triage cases", "POST /tickets returns 503: no NVIDIA_API_KEY")
         return rep.finish()
 
-    # T1 - outage words set a SEV1 floor --------------------------------------
     tid, r = triage("Site is down", "Our whole site is down, every user gets 500 errors.")
     o = r.json()
     res = o["result"]
@@ -32,7 +24,6 @@ def main() -> int:
         "severity=sev1, rules include outage-keywords",
         short(o),
     )
-    # Paging is only allowed when nothing asks for a human.
     rep.check(
         "T1b",
         "SEV1 pages only when no review trigger fired",
@@ -41,7 +32,6 @@ def main() -> int:
         short(o),
     )
 
-    # T2 - noise words cap at SEV4 -------------------------------------------
     _, r = triage("How do I change my avatar?", "How do I change my profile picture?")
     o = r.json()
     res = o["result"]
@@ -53,7 +43,6 @@ def main() -> int:
         short(o),
     )
 
-    # T3 - enterprise floor beats the noise cap ------------------------------
     _, r = triage(
         "Password reset",
         "How do I do a password reset for my admin user?",
@@ -70,7 +59,6 @@ def main() -> int:
         short(o),
     )
 
-    # T4 - enterprise SEV1 must be confirmed by a human ----------------------
     _, r = triage(
         "Dashboard outage",
         "Outage: data not loading for all our analysts.",
@@ -87,7 +75,6 @@ def main() -> int:
         short(o),
     )
 
-    # T5 - tier looked up from the seeded customer ---------------------------
     _, r = triage(
         "How do I export?", "How do I export a CSV report?", customer_id="cus_001", tier=None
     )
@@ -101,7 +88,6 @@ def main() -> int:
         short(o),
     )
 
-    # T6 - security words always go to a human ------------------------------
     _, r = triage("Possible breach", "We saw unauthorized access to an admin account.")
     o = r.json()
     rep.check(
@@ -114,7 +100,6 @@ def main() -> int:
         short(o),
     )
 
-    # T7 - data loss / legal words always go to a human ----------------------
     _, r = triage("GDPR request", "Our lawyer asks about a GDPR data loss incident.")
     o = r.json()
     rep.check(
@@ -125,7 +110,6 @@ def main() -> int:
         short(o),
     )
 
-    # T8 - keywords match whole words only -----------------------------------
     _, r = triage("Slow downloads", "Downloads of invoices are a bit slow today.")
     o = r.json()
     rep.check(
@@ -136,7 +120,6 @@ def main() -> int:
         short(o),
     )
 
-    # T9 - the stored triage matches what POST returned ----------------------
     r = request("GET", f"/tickets/{tid}")
     stored = r.json() if r.status == 200 else {}
     rep.check(

@@ -1,9 +1,4 @@
-"""03 - Human-in-the-loop: a risky ticket lands in the review queue, live on the
-page (SSE), a human decides once, and the decision is exported as a label.
-
-Needs NVIDIA_API_KEY.
-    python scripts/e2e/03_review_flow.py
-"""
+"""03 - HITL: risky ticket -> review queue live via SSE -> human decides once -> label export."""
 
 from __future__ import annotations
 
@@ -30,7 +25,7 @@ SSE_WAIT_S = 30.0
 
 
 def listen_sse(events: queue.Queue[tuple[str, dict[str, Any]]], ready: threading.Event) -> None:
-    """Read /review/stream and put (event, data) pairs on the queue. Daemon thread."""
+    """Read /review/stream and put (event, data) pairs on the queue."""
     req = urllib.request.Request(
         BASE_URL + "/review/stream", headers={"Accept": "text/event-stream"}
     )
@@ -77,7 +72,6 @@ def main() -> int:
         "connected" if ready.is_set() else "no connection",
     )
 
-    # A security ticket: the rule security-keywords always sends it to a human.
     tid, r = triage("Leaked keys", "Our API keys were leaked; possible unauthorized access.")
     o = r.json()
     rep.check(
@@ -108,7 +102,6 @@ def main() -> int:
         "found" if tid in page.body else "missing",
     )
 
-    # A human corrects the AI: different severity and category.
     r = request(
         "POST",
         f"/review/{review_id}/decision",
@@ -130,7 +123,6 @@ def main() -> int:
         f"accepted_ai={d.get('accepted_ai')}",
     )
 
-    # Exactly one decision wins, even if a second reviewer clicks later.
     r = request("POST", f"/review/{review_id}/decision", json_body={"action": "accept"})
     rep.check(
         "H6",
@@ -166,7 +158,6 @@ def main() -> int:
         json.dumps(row)[:200] if row else "no row",
     )
 
-    # The page's own form: accept the AI answer, server answers 303 back to /review.
     tid2, r = triage("GDPR deletion", "A lawyer says we lost deleted data under GDPR.")
     review_id2 = wait_for_created(events, tid2)
     if review_id2 is None:

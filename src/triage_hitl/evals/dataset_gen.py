@@ -1,20 +1,4 @@
-"""Deterministic generator for `data/labeled.jsonl` (synthetic, fictional companies).
-
-    python -m triage_hitl.evals.dataset_gen            # rewrites data/labeled.jsonl
-    python -m triage_hitl.evals.dataset_gen out.jsonl
-
-Labels follow the severity definitions in `agent/prompts/triage_v1.md` (impact, not
-tone). Team conventions: how-to and feature requests go to `support`; billing to
-`payments`; login/SSO/MFA/user management to `identity`; exports, imports, reports and
-sync to `data`; breaches, vulnerabilities, compliance and legal requests to `security`.
-
-Hard cases have `notes` starting with `hard: <kind>;`. Kinds: angry_trivial,
-angry_real, calm_outage, sarcasm, missing_info, mixed_signals, enterprise_noise,
-security_casual, non_native, very_short, long_rambling. Notes that say a rule "fires"
-mark tickets where a rule in `rules.yaml` clamps severity away from the label (10
-tickets: outage-keyword floor, noise cap, enterprise floor), so the pipeline gets them
-wrong until the rule or prompt changes.
-"""
+"""Deterministic generator for `data/labeled.jsonl` (synthetic, fictional companies)."""
 
 from __future__ import annotations
 
@@ -33,19 +17,16 @@ _STEP: Final = timedelta(minutes=37)
 
 E, P, F = CustomerTier.ENTERPRISE, CustomerTier.PRO, CustomerTier.FREE
 COMPANIES: Final[dict[str, CustomerTier]] = {
-    # enterprise
-    "brightwave": E,  # Brightwave Analytics
-    "northpine": E,  # Northpine Logistics
-    "tidewell": E,  # Tidewell Health
-    "haldane": E,  # Haldane Freight
-    "vantorra": E,  # Vantorra Capital
-    # pro
+    "brightwave": E,
+    "northpine": E,
+    "tidewell": E,
+    "haldane": E,
+    "vantorra": E,
     "orbitly": P,
-    "kestrel": P,  # Kestrel Foods
-    "copperleaf": P,  # Copperleaf Studios
-    "mirabel": P,  # Mirabel Retail
-    "quillstone": P,  # Quillstone Legal
-    # free
+    "kestrel": P,
+    "copperleaf": P,
+    "mirabel": P,
+    "quillstone": P,
     "pixelnest": F,
     "saltmarsh": F,
     "tinyforge": F,
@@ -57,7 +38,6 @@ OUT, PERF, BUG, BILL = Category.OUTAGE, Category.PERFORMANCE, Category.BUG, Cate
 SEC, LOSS, ACC = Category.SECURITY, Category.DATA_LOSS, Category.ACCOUNT_ACCESS
 FEAT, HOW, OTH = Category.FEATURE_REQUEST, Category.HOW_TO, Category.OTHER
 
-# (severity, category, team, company, subject, body, notes)
 Row = tuple[Severity, Category, str, str, str, str, str | None]
 
 _LONG_SEV1 = (
@@ -104,7 +84,6 @@ _LONG_SEV4 = (
 
 # fmt: off
 _ROWS: Final[list[Row]] = [
-    # ---------------------------------------------------------------- SEV1 (20)
     (S1, OUT, "platform", "brightwave", "All API calls returning HTTP 500",
      "Since 09:12 UTC every request to your REST API returns HTTP 500 for all of our "
      "integrations. Our dashboards are empty and our ops team is stuck. Your status page "
@@ -179,7 +158,6 @@ _ROWS: Final[list[Row]] = [
      "of our 600 drivers, and our dispatcher says contacts at two other carriers see the "
      "same. Kind regards.",
      "hard: calm_outage; neutral tone, many users at several customers down"),
-    # ---------------------------------------------------------------- SEV2 (30)
     (S2, PERF, "platform", "brightwave", "Dashboard queries extremely slow",
      "Dashboards that loaded in 2 s now take 45 to 60 s for our whole analytics team (80 "
      "people) since Tuesday. We have no workaround and month-end reports are due.", None),
@@ -281,7 +259,6 @@ _ROWS: Final[list[Row]] = [
      "Since this morning we get 429 after about 10 requests per minute; the documented "
      "limit is 600. The forum thread has 30+ users with the same. All our syncs fail.",
      None),
-    # ---------------------------------------------------------------- SEV3 (50)
     (S3, BUG, "platform", "orbitly", "Date picker shows wrong week start",
      "The calendar starts weeks on Sunday although our locale is set to Monday. Annoying, "
      "but we can type dates by hand.", None),
@@ -436,7 +413,6 @@ _ROWS: Final[list[Row]] = [
     (S3, BUG, "platform", "tinyforge", "Tooltip cut off at screen edge",
      "Tooltips on the right-most column get cut off by the screen edge. I can scroll to "
      "read them.", None),
-    # ---------------------------------------------------------------- SEV4 (50)
     (S4, HOW, "support", "orbitly", "Adding a teammate",
      "Hi, what's the way to add a new teammate to our workspace? Do they need their own "
      "plan?", None),

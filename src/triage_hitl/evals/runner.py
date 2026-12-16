@@ -1,15 +1,4 @@
-"""Eval runner: labeled records through the real pipeline, into an `EvalReport`.
-
-    records = load_dataset(Path("data/labeled.jsonl"))
-    pipeline = build_eval_pipeline(settings, mock=True)
-    report = await run_eval(records, pipeline, concurrency=4, dataset_path=..., mock=True)
-    write_report(report, Path("reports"))   # reports/eval-<UTC>.json + reports/latest.json
-
-Evals never write the main database: the pipeline is built with `persist=False`, and
-the default hooks get `engine=None`, so HITL triggers are computed but nothing is
-queued. The report's `failures` list is the input of the improver (T12), and so is
-`swarm.judge_disagreements` when judges ran (`run_eval(..., judges=...)`).
-"""
+"""Eval runner: labeled records through the real pipeline, into an `EvalReport`."""
 
 from __future__ import annotations
 
@@ -81,9 +70,6 @@ class DatasetError(ValueError):
     """The labeled dataset is missing, empty, or has an invalid line."""
 
 
-# --- Report models -----------------------------------------------------------
-
-
 class DatasetInfo(BaseModel):
     path: str | None
     sha256: str
@@ -145,6 +131,8 @@ class Failure(BaseModel):
 
 
 class EvalReport(BaseModel):
+    """Full eval run report written to reports/: metrics, per-ticket rows, failures, swarm."""
+
     run_id: str
     started_at: datetime
     finished_at: datetime
@@ -157,14 +145,11 @@ class EvalReport(BaseModel):
     metrics: EvalMetrics
     tickets: list[TicketRow]
     failures: list[Failure]
-    swarm: SwarmReport | None = None  # only with `--swarm N`; omitted from the JSON when off
-
-
-# --- Dataset -----------------------------------------------------------------
+    swarm: SwarmReport | None = None
 
 
 def load_dataset(path: Path) -> list[EvalRecord]:
-    """Read and validate a labeled JSONL file. Raises `DatasetError` with the line number."""
+    """Read and validate a labeled JSONL file."""
     if not path.is_file():
         raise DatasetError(f"dataset not found: {path}")
     records: list[EvalRecord] = []
@@ -197,23 +182,15 @@ def _sha256(records: Sequence[EvalRecord], path: Path | None) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-# --- Pipeline ----------------------------------------------------------------
-
-
 def build_eval_pipeline(settings: Settings, *, mock: bool) -> TriagePipeline:
-    """Pipeline for evals: no SQLite, default hooks with no engine (nothing queued).
-
-    `mock=True` uses `MockClassifier` and a no-op tracer (no network at all).
-    """
+    """Pipeline for evals: no SQLite, default hooks with no engine (nothing queued)."""
     if mock:
         return build_pipeline(settings, agent=MockClassifier(), tracer=NoopTracer(), persist=False)
     return build_pipeline(settings, persist=False)
 
 
-# --- Rows and failures -------------------------------------------------------
-
-
 def failure_kinds(record: EvalRecord, outcome: PipelineOutcome) -> list[FailureKind]:
+    """Label how a ticket failed (wrong/missed SEV1/false page/...) for the improver."""
     result = outcome.result
     kinds: list[FailureKind] = []
     if result.severity != record.expected_severity:
@@ -293,9 +270,6 @@ def _failure(row: EvalRow, kinds: list[FailureKind]) -> Failure:
     )
 
 
-# --- Run ---------------------------------------------------------------------
-
-
 async def run_eval(
     records: Sequence[EvalRecord],
     pipeline: TriagePipeline,
@@ -307,12 +281,7 @@ async def run_eval(
     judges: Sequence[Judge] = (),
     judge_concurrency: int = DEFAULT_JUDGE_CONCURRENCY,
 ) -> EvalReport:
-    """Triage every record (at most `concurrency` at once) and score the results.
-
-    With `judges`, every judge then grades every result (see `evals.swarm`); judges
-    never see the labels. Rows keep dataset order. Raises `NimConfigError` if the
-    real agent has no key.
-    """
+    """Triage every record (at most `concurrency` at once) and score the results."""
     if concurrency < 1:
         raise ValueError("concurrency must be at least 1")
     started = utcnow()
@@ -363,7 +332,7 @@ async def run_eval(
 
 
 def write_report(report: EvalReport, reports_dir: Path) -> Path:
-    """Write `eval-<UTC timestamp>.json` and overwrite `latest.json`. Returns the first."""
+    """Write `eval-<UTC timestamp>.json` and overwrite `latest.json`."""
     reports_dir.mkdir(parents=True, exist_ok=True)
     stamp = report.started_at.strftime("%Y%m%dT%H%M%SZ")
     path = reports_dir / f"eval-{stamp}.json"
@@ -371,7 +340,7 @@ def write_report(report: EvalReport, reports_dir: Path) -> Path:
         path = reports_dir / f"eval-{stamp}-{report.run_id}.json"
     data = report.model_dump(mode="json")
     if data.get("swarm") is None:
-        data.pop("swarm", None)  # keep the T10 key set when the swarm did not run
+        data.pop("swarm", None)
     text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
     path.write_text(text, encoding="utf-8")
     (reports_dir / "latest.json").write_text(text, encoding="utf-8")

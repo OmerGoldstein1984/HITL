@@ -1,20 +1,4 @@
-"""Triage pipeline: pre-rules -> enrichment -> LLM -> post-rules -> HITL hooks -> paging.
-
-One trace per ticket (`triage`) with spans `rules.pre`, `enrich`, `rules.post`, `gate`;
-the agent records its own `llm` generation on the same trace.
-
-    pipeline = build_pipeline(settings)        # real agent, store, tracer, default hooks
-    outcome = await pipeline.process(ticket)   # -> PipelineOutcome
-
-Hooks (`ResultHook`) see the final result and return HITL triggers. The HITL gate
-(`triage_hitl.hitl.gate`) is registered automatically by `build_pipeline` if that
-module exposes `build_hook(settings, engine) -> ResultHook`; more can be added with
-`pipeline.on_result(hook)`.
-
-Paging (simulated, a `page.simulated` log event) happens only for a final SEV1/SEV2
-with no triggers, no `needs_human`, no rule demanding review, and confidence at or above
-the threshold. A ticket waiting for a human is never auto-paged.
-"""
+"""Core flow per ticket: pre-rules -> enrich -> LLM -> post-rules -> HITL gate -> page or queue."""
 
 from __future__ import annotations
 
@@ -29,9 +13,8 @@ from typing import TYPE_CHECKING, Final, Protocol
 from pydantic import BaseModel, Field
 
 from triage_hitl.agent.enrich import Enricher
-from triage_hitl.agent.triage import DEFAULT_TEAM, SimilarTicket, TriageContext
+from triage_hitl.agent.triage import SimilarTicket, TriageContext, fail_safe_result
 from triage_hitl.models import (
-    Category,
     CustomerTier,
     HitlTrigger,
     Settings,
@@ -65,21 +48,16 @@ __all__ = [
 log = get_logger(__name__)
 
 LLM_BUDGET_S: Final = 15.0
-"""Wall-clock budget for one `agent.classify` call, retries included."""
 
 PAGE_SEVERITIES: Final = frozenset({Severity.SEV1, Severity.SEV2})
 
 GATE_MODULE: Final = "triage_hitl.hitl.gate"
-"""If importable and it defines `build_hook(settings, engine)`, its hook is a default."""
 
 _SUMMARY_MAX: Final = 500
 
 
-# --- Contracts ---------------------------------------------------------------
-
-
 class Classifier(Protocol):
-    """What the pipeline needs from the agent. `TriageAgent` satisfies it."""
+    """Anything that turns a ticket into a TriageResult (real LLM agent or offline mock)."""
 
     async def classify(
         self,
@@ -90,12 +68,7 @@ class Classifier(Protocol):
 
 
 class ResultHook(Protocol):
-    """Runs after post-rules; returns HITL triggers (empty list = no review needed).
-
-    `result` is the final result (rules applied); `raw` is the AI result before rules
-    clamped it (use `raw.severity` for floor-vs-AI disagreement). An exception raised
-    by a hook is logged and turned into a RULE trigger, so the ticket is not paged.
-    """
+    """Post-triage hook that returns HITL triggers; the HITL gate is the default one."""
 
     async def __call__(
         self,
@@ -136,38 +109,15 @@ class TicketIn(BaseModel):
 class PipelineOutcome(BaseModel):
     """Everything the pipeline decided for one ticket."""
 
-    result: TriageResult  # final: rules applied
-    raw_ai_severity: Severity  # what the agent said before rules
+    result: TriageResult
+    raw_ai_severity: Severity
     pre: RuleOutcome
-    post: RuleOutcome  # cumulative (pre + post rules)
+    post: RuleOutcome
     similar_tickets: list[SimilarTicket] = []
     triggers: list[TriggerHit] = []
     paged: bool = False
     trace_id: str | None = None
     latency_ms: int
-
-
-# --- Helpers -----------------------------------------------------------------
-
-
-def fail_safe_result(ticket: Ticket, pre: RuleOutcome | None, reason: str) -> TriageResult:
-    """Same shape as the agent's fail-safe: floor or SEV2, needs a human, confidence 0."""
-    severity = pre.severity_floor if pre and pre.severity_floor else Severity.SEV2
-    return TriageResult(
-        ticket_id=ticket.id,
-        severity=severity,
-        category=Category.OTHER,
-        team=DEFAULT_TEAM,
-        summary=ticket.subject[:_SUMMARY_MAX],
-        confidence=0.0,
-        rationale=(
-            f"Automatic triage failed ({reason}); severity is a fail-safe default "
-            "and a human must classify this ticket."
-        ),
-        applied_rules=list(pre.applied_rules) if pre else [],
-        needs_human=True,
-        needs_human_reason=reason,
-    )
 
 
 def page_blockers(
@@ -176,11 +126,7 @@ def page_blockers(
     triggers: Sequence[TriggerHit],
     settings: Settings,
 ) -> list[str]:
-    """Why a final result must not be auto-paged. Empty list = page it (if SEV1/SEV2).
-
-    Independent of the gate hook, so the never-page-low-confidence rule holds even
-    when no gate is registered.
-    """
+    """Reasons not to auto-page a SEV1/SEV2; empty list means page on-call now."""
     reasons: list[str] = []
     if triggers:
         reasons.append("hitl_triggers")
@@ -188,17 +134,10 @@ def page_blockers(
         reasons.append("ai_needs_human")
     if post.require_human:
         reasons.append("rule_requires_human")
-    threshold = (
-        settings.sev1_confidence_threshold
-        if result.severity is Severity.SEV1
-        else settings.confidence_threshold
-    )
+    threshold = settings.threshold_for(result.severity)
     if result.confidence < threshold:
         reasons.append("low_confidence")
     return reasons
-
-
-# --- Pipeline ----------------------------------------------------------------
 
 
 class TriagePipeline:
@@ -228,12 +167,12 @@ class TriagePipeline:
         self.similar_k = similar_k
 
     def on_result(self, hook: ResultHook) -> ResultHook:
-        """Register a hook. Returns it, so it also works as a decorator."""
+        """Register a hook."""
         self.hooks.append(hook)
         return hook
 
     async def process(self, ticket: Ticket) -> PipelineOutcome:
-        """Triage one ticket. Raises only for configuration errors (`NimConfigError`)."""
+        """Triage one ticket end to end, trace every step, persist, and decide paging."""
         started = time.perf_counter()
         with self.tracer.trace(
             "triage",
@@ -389,9 +328,6 @@ class TriagePipeline:
         return True
 
 
-# --- Factory -----------------------------------------------------------------
-
-
 def default_hooks(settings: Settings, engine: Engine | None) -> list[ResultHook]:
     """Hooks every real pipeline gets: the HITL gate, if `GATE_MODULE` provides one."""
     try:
@@ -418,13 +354,7 @@ def build_pipeline(
     persist: bool = True,
     hooks: Sequence[ResultHook] | None = None,
 ) -> TriagePipeline:
-    """The real pipeline: SQLite store (tables created), history-backed enrichment,
-    NIM agent (client built on first call, so a missing key raises `NimConfigError`
-    only when a ticket is processed), process tracer, and `default_hooks`.
-
-    Pass `agent` to use a fake classifier (offline evals/tests), `persist=False` to
-    skip SQLite entirely, `hooks` to replace the default hooks.
-    """
+    """Wire the production pipeline: SQLite store, TF-IDF enricher, NIM agent, tracer, HITL gate."""
     from triage_hitl.agent.triage import TriageAgent
 
     settings = settings or Settings()

@@ -1,19 +1,4 @@
-"""Swarm judges: N LLM judges grade each triage result; agreement stats for the report.
-
-    judges = build_judges(3, settings, mock=False, tracer=get_tracer(settings))
-    swarm = await run_swarm(items, labels, judges, concurrency=4)
-
-Each judge sees the ticket and the system's output, never the gold label. It gives
-its own severity, whether it accepts the system output, a 1-5 score and a reason.
-Judges differ by persona (prompt variant) and temperature. All (ticket, judge) calls
-run concurrently under one `asyncio.Semaphore`. Invalid judge output, API errors and
-unexpected exceptions are recorded as invalid verdicts; only `NimConfigError` raises.
-
-The gold labels are used afterwards, only to score: Cohen's kappa (unweighted and
-quadratic-weighted) of the system, of each judge and of the majority vote against the
-labels, plus judge-vs-judge agreement. `judge_disagreements` lists tickets where the
-judges split or the majority disagrees with the system (input for the improver).
-"""
+"""LLM-as-a-judge swarm: N judges grade each triage; agreement stats (kappa) measure trust."""
 
 from __future__ import annotations
 
@@ -24,9 +9,6 @@ import re
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
-from functools import cache
-from importlib import resources
-from string import Template
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
 import openai
@@ -34,6 +16,7 @@ from openai import AsyncOpenAI
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from triage_hitl.agent.client import NimConfigError, make_nim_client
+from triage_hitl.agent.prompting import extract_json, load_prompt_file
 from triage_hitl.evals.agreement import (
     cohen_kappa,
     fleiss_kappa,
@@ -82,8 +65,7 @@ log = get_logger(__name__)
 
 JUDGE_PROMPT_VERSION: Final = "v1"
 MOCK_JUDGE_MODEL: Final = "mock-judge"
-DEFAULT_JUDGE_CONCURRENCY: Final = 4  # live NIM calls take ~10 s; keep this modest
-_USER_MARKER: Final = "<!-- user -->"
+DEFAULT_JUDGE_CONCURRENCY: Final = 4
 _REASON_MAX: Final = 500
 _SEVERITIES: Final[tuple[Severity, ...]] = (
     Severity.SEV1,
@@ -110,9 +92,6 @@ PERSONAS: Final[dict[str, str]] = {
 TEMPERATURES: Final[tuple[float, ...]] = (0.0, 0.3, 0.7)
 
 
-# --- Models ------------------------------------------------------------------
-
-
 class JudgeSpec(BaseModel):
     name: str
     persona: str
@@ -121,7 +100,7 @@ class JudgeSpec(BaseModel):
 
 
 class JudgeItem(BaseModel):
-    """What a judge sees: the ticket and the system's result. No gold label."""
+    """What a judge sees: the ticket and the system's result."""
 
     ticket: Ticket
     system: TriageResult
@@ -149,7 +128,7 @@ class JudgeVerdict(BaseModel):
 
 
 class JudgeResult(BaseModel):
-    """One (ticket, judge) call. `verdict` is None when the output was invalid."""
+    """One (ticket, judge) call."""
 
     ticket_id: str
     judge: str
@@ -193,7 +172,7 @@ class TicketJudgement(BaseModel):
     system_severity: Severity
     votes: dict[str, Severity | None]
     majority_severity: Severity | None
-    agreement: float | None  # share of agreeing judge pairs (Fleiss' P_i)
+    agreement: float | None
     unanimous: bool
 
 
@@ -233,29 +212,13 @@ class SwarmReport(BaseModel):
     judge_disagreements: list[JudgeDisagreement]
 
 
-# --- Prompt ------------------------------------------------------------------
-
-
-@cache
-def _load_prompt(version: str) -> tuple[Template, Template]:
-    name = f"judge_{version}.md"
-    try:
-        text = resources.files("triage_hitl.agent").joinpath("prompts", name).read_text("utf-8")
-    except FileNotFoundError as exc:
-        raise ValueError(f"unknown judge prompt version {version!r}: no {name}") from exc
-    system, sep, user = text.partition(_USER_MARKER)
-    if not sep:
-        raise ValueError(f"{name} has no {_USER_MARKER} separator")
-    return Template(system.strip()), Template(user.strip())
-
-
 def render_judge_messages(
     item: JudgeItem, persona: str, version: str = JUDGE_PROMPT_VERSION
 ) -> list[dict[str, str]]:
     """System prompt with the persona slot filled, then the ticket and system output."""
     if persona not in PERSONAS:
         raise ValueError(f"unknown persona {persona!r}")
-    system, user = _load_prompt(version)
+    system, user = load_prompt_file(f"judge_{version}.md")
     ticket, result = item.ticket, item.system
     values = {
         "customer_tier": ticket.customer_tier.value,
@@ -274,26 +237,9 @@ def render_judge_messages(
     ]
 
 
-_FENCE = re.compile(r"^\s*```[a-zA-Z0-9_-]*\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL)
-
-
 def parse_verdict(text: str | None) -> JudgeVerdict:
-    """Validate a judge reply (tolerates fences and prose around one JSON object).
-
-    Raises `json.JSONDecodeError` or `ValidationError`.
-    """
-    raw = (text or "").strip()
-    fenced = _FENCE.match(raw)
-    if fenced:
-        raw = fenced.group(1).strip()
-    if not raw.startswith("{"):
-        start, end = raw.find("{"), raw.rfind("}")
-        if start != -1 and end > start:
-            raw = raw[start : end + 1]
-    return JudgeVerdict.model_validate(json.loads(raw))
-
-
-# --- Judges ------------------------------------------------------------------
+    """Validate a judge reply (tolerates fences and prose around one JSON object)."""
+    return JudgeVerdict.model_validate(json.loads(extract_json(text)))
 
 
 class Judge(Protocol):
@@ -325,7 +271,7 @@ def _error(exc: BaseException) -> str:
 
 
 class LlmJudge:
-    """A judge backed by NIM. Each call is a Langfuse generation (no-op tracer: nothing)."""
+    """A judge backed by NIM."""
 
     def __init__(
         self,
@@ -398,7 +344,6 @@ class LlmJudge:
         messages: list[dict[str, str]],
         trace: TraceHandle | None,
     ) -> tuple[str | None, str | None]:
-        """Returns (reply text, error); error is set only for API failures."""
         spec = self._spec
         gen_cm = (
             trace.generation(
@@ -455,14 +400,7 @@ def _shift(severity: Severity, by: int) -> Severity:
 
 
 class MockJudge:
-    """Deterministic offline judge for `triage eval --mock --swarm N`. No network.
-
-    Starts from the mock keyword classifier's own severity (computed from the ticket,
-    not from the system output) and nudges it by persona: the SRE escalates when the
-    text speaks of broad scope, the skeptic de-escalates on softeners, the support
-    lead deviates on a stable hash of (ticket id, judge name). Like `MockClassifier`,
-    it exists to exercise the harness, not to be right.
-    """
+    """Deterministic offline judge for `triage eval --mock --swarm N`."""
 
     def __init__(self, spec: JudgeSpec) -> None:
         self._spec = spec
@@ -503,14 +441,11 @@ def build_judges(
     tracer: Tracer | None = None,
     client: AsyncOpenAI | None = None,
 ) -> list[Judge]:
-    """N judges. Live judges share one NIM client (built here unless given)."""
+    """N judges."""
     if mock:
         return [MockJudge(s) for s in judge_specs(n, MOCK_JUDGE_MODEL)]
     shared = client if client is not None else make_nim_client(settings)
     return [LlmJudge(shared, settings, s, tracer) for s in judge_specs(n, settings.nim_model)]
-
-
-# --- Run and score -----------------------------------------------------------
 
 
 async def run_swarm(
@@ -519,10 +454,7 @@ async def run_swarm(
     judges: Sequence[Judge],
     concurrency: int = DEFAULT_JUDGE_CONCURRENCY,
 ) -> SwarmReport:
-    """Every judge grades every item (at most `concurrency` calls in flight), then score.
-
-    `labels` maps ticket id to the gold severity; judges never see it.
-    """
+    """Every judge grades every item (bounded concurrency), then summarize agreement."""
     if concurrency < 1:
         raise ValueError("concurrency must be at least 1")
     if not judges:
@@ -553,7 +485,6 @@ async def run_swarm(
 
     results = await asyncio.gather(*(one(item, j) for item in items for j in judges))
     duration = time.perf_counter() - started
-    # gather keeps order: item-major, judge-minor
     grid = [list(results[i * len(judges) : (i + 1) * len(judges)]) for i in range(len(items))]
     return summarize_swarm(
         items, labels, [j.spec for j in judges], grid, concurrency=concurrency, duration_s=duration
@@ -577,7 +508,7 @@ def summarize_swarm(
     concurrency: int,
     duration_s: float = 0.0,
 ) -> SwarmReport:
-    """Agreement statistics from a results grid (`grid[item][judge]`)."""
+    """Agreement statistics from a results grid (grid[item][judge])."""
     gold = [labels[i.ticket.id] for i in items]
     gold_opt: list[Severity | None] = list(gold)
     system = [i.system.severity for i in items]

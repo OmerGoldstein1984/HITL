@@ -1,8 +1,4 @@
-"""01 - Smoke: the stack is up and the API guards its edges.
-
-Needs no NVIDIA key. Run after `docker compose up`:
-    python scripts/e2e/01_smoke.py
-"""
+"""01 - Smoke: the stack is up and the API guards its edges."""
 
 from __future__ import annotations
 

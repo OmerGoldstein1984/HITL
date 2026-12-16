@@ -1,23 +1,11 @@
-"""Human review queue in SQLite. Framework-free; the API layer (T8) builds on it.
-
-    queue = ReviewQueue(engine)                      # bus defaults to get_bus()
-    item = queue.enqueue(ticket, result, triggers)   # -> ReviewItem; publishes review.created
-    queue.list()                                     # pending, newest first
-    queue.resolve(item.id, decision)                 # publishes review.resolved
-    for row in queue.decisions():                    # ResolvedReview, oldest decision first
-        row.to_eval_record()                         # one `data/labeled.jsonl` row
-
-At most one pending item exists per ticket: re-triaging a ticket that is still waiting
-updates that item (same id, same `created_at`) instead of adding a second one. Once the
-item is resolved, a later re-triage that raises triggers opens a new item.
-"""
+"""Human review queue in SQLite."""
 
 from __future__ import annotations
 
 import builtins
 import uuid
 from collections.abc import Iterator, Sequence
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
@@ -34,6 +22,7 @@ from triage_hitl.models import (
     Ticket,
     TriageResult,
     TriggerHit,
+    as_utc,
     utcnow,
 )
 from triage_hitl.observability import get_logger
@@ -54,11 +43,6 @@ log = get_logger(__name__)
 LABEL_SOURCE = "human_review"
 
 
-def _aware(value: datetime) -> datetime:
-    """SQLite drops tzinfo; every stored timestamp is UTC."""
-    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-
-
 class ReviewNotFoundError(KeyError):
     """No review item with that id."""
 
@@ -73,17 +57,15 @@ class ReviewRow(SQLModel, table=True):
     id: str = Field(primary_key=True)
     ticket_id: str = Field(index=True)
     status: ReviewStatus = Field(index=True)
-    item: dict[str, Any] = Field(sa_column=Column(JSON, nullable=False))  # ReviewItem JSON
+    item: dict[str, Any] = Field(sa_column=Column(JSON, nullable=False))
     triggers: list[dict[str, Any]] = Field(sa_column=Column(JSON, nullable=False))
     created_at: datetime = Field(default_factory=utcnow, index=True)
     resolved_at: datetime | None = None
-    decision: dict[str, Any] | None = Field(  # ReviewDecision JSON
-        default=None, sa_column=Column(JSON, nullable=True)
-    )
+    decision: dict[str, Any] | None = Field(default=None, sa_column=Column(JSON, nullable=True))
 
     def to_item(self) -> ReviewItem:
         return ReviewItem.model_validate(
-            {**self.item, "status": self.status, "created_at": _aware(self.created_at)}
+            {**self.item, "status": self.status, "created_at": as_utc(self.created_at)}
         )
 
 
@@ -112,7 +94,6 @@ class ResolvedReview(BaseModel):
         )
 
 
-# Newest first; rowid breaks ties between items created in the same microsecond.
 _NEWEST_FIRST: tuple[Any, ...] = (
     ReviewRow.created_at.desc(),  # type: ignore[attr-defined]
     literal_column("reviews.rowid").desc(),
@@ -120,7 +101,7 @@ _NEWEST_FIRST: tuple[Any, ...] = (
 
 
 class ReviewQueue:
-    """Pending and resolved review items. Every change is published on `bus`."""
+    """Pending and resolved review items."""
 
     def __init__(self, engine: Engine, bus: EventBus | None = None) -> None:
         self.engine = engine
@@ -129,7 +110,7 @@ class ReviewQueue:
     def enqueue(
         self, ticket: Ticket, result: TriageResult, triggers: Sequence[TriggerHit]
     ) -> ReviewItem:
-        """Queue `ticket` for review, or update its pending item. Publishes `review.created`."""
+        """Add a ticket to the review queue (or refresh its pending item) and notify live pages."""
         hits = builtins.list(triggers)
         with Session(self.engine) as session:
             row = session.exec(
@@ -193,18 +174,13 @@ class ReviewQueue:
             return int(session.exec(query).one())
 
     def resolve(self, review_id: str, decision: ReviewDecision) -> ReviewItem:
-        """Record the human decision. Publishes `review.resolved`.
-
-        Raises `ReviewNotFoundError` for an unknown id, `ValueError` if the decision is
-        for another review, and `ReviewAlreadyResolvedError` if a decision exists.
-        """
+        """Record the human decision exactly once (atomic pending -> resolved) and notify."""
         if decision.review_id != review_id:
             raise ValueError(
                 f"decision.review_id {decision.review_id!r} does not match {review_id!r}"
             )
         resolved_at = utcnow()
         with Session(self.engine) as session:
-            # Conditional update: of two concurrent resolves, exactly one wins.
             outcome: CursorResult[Any] = session.execute(  # type: ignore[assignment]
                 update(ReviewRow)
                 .where(
@@ -252,7 +228,7 @@ class ReviewQueue:
             yield ResolvedReview(
                 item=row.to_item(),
                 decision=ReviewDecision.model_validate(row.decision),
-                resolved_at=_aware(row.resolved_at),
+                resolved_at=as_utc(row.resolved_at),
             )
 
     def _publish(self, kind: EventType, item: ReviewItem, severity: Severity) -> None:

@@ -1,24 +1,4 @@
-"""Eval metrics: pure functions over `EvalRow` (labeled record + pipeline outcome).
-
-Every ratio returns `None` when its denominator is zero (no rows, a class never
-expected or never predicted), so an empty or lopsided run never crashes.
-
-Definitions:
-
-- severity / category / team accuracy: share of rows where the final (rules-applied)
-  value equals the label.
-- per-severity precision, recall, F1 (one-vs-rest). F1 is `None` if precision or
-  recall is `None`, and 0.0 if both are 0.
-- SEV1 recall: recall of `sev1` (missed outages are the costliest error).
-- SEV4 precision ("noise precision"): of tickets predicted `sev4`, the share that
-  really are noise (a real problem filed as noise is never looked at).
-- HITL rate: share routed to a human: any gate trigger, the AI's own `needs_human`,
-  or a rule that requires a human (`post.require_human`), so the metric holds even
-  when no gate hook is registered.
-- invalid-output rate: share where the agent fell back to its fail-safe
-  (`needs_human_reason` is `invalid_output` or starts with `llm_error`).
-- latency p50/p95: nearest-rank percentiles of `PipelineOutcome.latency_ms`.
-"""
+"""Eval metrics: pure functions over `EvalRow` (labeled record + pipeline outcome)."""
 
 from __future__ import annotations
 
@@ -69,7 +49,6 @@ LLM_ERROR_PREFIX: Final = "llm_error"
 Op = Literal[">=", "<="]
 
 TARGETS: Final[dict[str, tuple[Op, float]]] = {
-    # spec Success Criteria 2 and 3
     "severity_accuracy": (">=", 0.85),
     "sev1_recall": (">=", 0.95),
     "sev4_precision": (">=", 0.90),
@@ -89,7 +68,7 @@ class ClassScores(BaseModel):
     precision: float | None
     recall: float | None
     f1: float | None
-    support: int  # rows with this expected label
+    support: int
 
 
 class TargetCheck(BaseModel):
@@ -97,10 +76,12 @@ class TargetCheck(BaseModel):
     op: Op
     target: float
     value: float | None
-    passed: bool | None  # None when the value could not be computed
+    passed: bool | None
 
 
 class EvalMetrics(BaseModel):
+    """Headline quality numbers of one eval run plus per-severity scores and target checks."""
+
     n: int
     severity_accuracy: float | None
     category_accuracy: float | None
@@ -113,7 +94,7 @@ class EvalMetrics(BaseModel):
     latency_ms_p50: float | None
     latency_ms_p95: float | None
     per_severity: dict[str, ClassScores]
-    confusion_matrix: dict[str, dict[str, int]]  # expected -> got -> count
+    confusion_matrix: dict[str, dict[str, int]]
     targets: list[TargetCheck]
 
     @computed_field  # type: ignore[prop-decorator]
@@ -122,18 +103,12 @@ class EvalMetrics(BaseModel):
         return all(t.passed is True for t in self.targets)
 
 
-# --- Helpers -----------------------------------------------------------------
-
-
 def _ratio(num: int, den: int) -> float | None:
     return num / den if den else None
 
 
 def _share(rows: Sequence[EvalRow], pred: Callable[[EvalRow], bool]) -> float | None:
     return _ratio(sum(1 for r in rows if pred(r)), len(rows))
-
-
-# --- Accuracy ----------------------------------------------------------------
 
 
 def severity_accuracy(rows: Sequence[EvalRow]) -> float | None:
@@ -146,9 +121,6 @@ def category_accuracy(rows: Sequence[EvalRow]) -> float | None:
 
 def team_accuracy(rows: Sequence[EvalRow]) -> float | None:
     return _share(rows, lambda r: r.outcome.result.team == r.record.expected_team)
-
-
-# --- Per class ---------------------------------------------------------------
 
 
 def per_severity(rows: Sequence[EvalRow]) -> dict[str, ClassScores]:
@@ -191,9 +163,6 @@ def confusion_matrix(rows: Sequence[EvalRow]) -> dict[str, dict[str, int]]:
     return cm
 
 
-# --- HITL, failures, paging --------------------------------------------------
-
-
 def is_hitl(outcome: PipelineOutcome) -> bool:
     """Routed to a human: a gate trigger, the AI's own flag, or a rule demanding review."""
     return bool(outcome.triggers or outcome.result.needs_human or outcome.post.require_human)
@@ -217,19 +186,13 @@ def paged_count(rows: Sequence[EvalRow]) -> int:
     return sum(1 for r in rows if r.outcome.paged)
 
 
-# --- Latency -----------------------------------------------------------------
-
-
 def percentile(values: Sequence[float], p: float) -> float | None:
-    """Nearest-rank percentile (`p` in 0..100). `None` for no values."""
+    """Nearest-rank percentile (`p` in 0..100)."""
     if not values:
         return None
     ordered = sorted(values)
     index = max(0, math.ceil(p / 100 * len(ordered)) - 1)
     return ordered[min(index, len(ordered) - 1)]
-
-
-# --- Summary -----------------------------------------------------------------
 
 
 def check_targets(values: dict[str, float | None]) -> list[TargetCheck]:
@@ -249,6 +212,7 @@ def check_targets(values: dict[str, float | None]) -> list[TargetCheck]:
 
 
 def compute_metrics(rows: Sequence[EvalRow]) -> EvalMetrics:
+    """Score an eval run: accuracy, SEV1 recall, SEV4 precision, HITL rate, latency."""
     latencies = [r.outcome.latency_ms for r in rows]
     scores = per_severity(rows)
     headline = {

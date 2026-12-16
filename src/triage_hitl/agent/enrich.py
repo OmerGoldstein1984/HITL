@@ -1,12 +1,4 @@
-"""Enrichment: find similar resolved tickets with TF-IDF cosine similarity.
-
-Plain Python, no numpy. The index is built from a history loader and rebuilt lazily
-when the history size changes (for example after `triage seed`).
-
-    enricher = Enricher.from_store(engine)          # history from SQLite
-    enricher = Enricher(lambda: history_list)       # any loader (tests, evals)
-    similar = enricher.similar(ticket, k=3)         # -> list[SimilarTicket]
-"""
+"""Enrichment (lightweight RAG): find similar resolved tickets with TF-IDF cosine similarity."""
 
 from __future__ import annotations
 
@@ -28,7 +20,6 @@ if TYPE_CHECKING:
 __all__ = ["Enricher", "HistoryLoader", "tokenize"]
 
 HistoryLoader = Callable[[], Sequence["HistoryTicket"]]
-"""Returns every resolved ticket to search over."""
 
 _TOKEN: Final = re.compile(r"[a-z0-9]+")
 _MIN_TOKEN_LEN: Final = 2
@@ -67,7 +58,6 @@ class _Index:
         for c in counts:
             df.update(c.keys())
         n = len(self.items)
-        # Smoothed idf (as in scikit-learn): log((1 + n) / (1 + df)) + 1.
         self.idf = {t: math.log((1 + n) / (1 + d)) + 1.0 for t, d in df.items()}
         self.vectors = [self.vectorize(c) for c in counts]
 
@@ -76,15 +66,14 @@ class _Index:
 
 
 class Enricher:
-    """Top-k similar resolved tickets for a new ticket. Thread-safe."""
+    """Top-k similar resolved tickets for a new ticket."""
 
     def __init__(
         self,
         history_loader: HistoryLoader,
         history_counter: Callable[[], int] | None = None,
     ) -> None:
-        """`history_counter` is a cheap size check; without it the loader runs on
-        every lookup to detect changes."""
+        """history_counter is a cheap size check so the index rebuilds only when history changes."""
         self._load = history_loader
         self._count = history_counter
         self._index: _Index | None = None
@@ -92,6 +81,7 @@ class Enricher:
 
     @classmethod
     def from_store(cls, engine: Engine) -> Enricher:
+        """Enricher backed by the SQLite history table."""
         from triage_hitl.store import count_history, list_history
 
         return cls(lambda: list_history(engine), lambda: count_history(engine))
@@ -109,8 +99,7 @@ class Enricher:
             return self._index
 
     def similar(self, ticket: Ticket, k: int = 3, min_score: float = 0.1) -> list[SimilarTicket]:
-        """Up to `k` past tickets with cosine similarity >= `min_score`, best first.
-        A history entry with the same id as `ticket` is skipped."""
+        """Up to `k` past tickets with cosine similarity >= `min_score`, best first."""
         index = self._current_index()
         if not index.items or k <= 0:
             return []

@@ -1,11 +1,4 @@
-"""04 - Offline loop inside the container: evals, LLM-as-a-judge swarm, improver.
-
-Uses --mock, so it needs no NVIDIA key and makes no network calls. Runs the CLI
-through `docker compose exec`, from the folder that holds docker-compose.yml.
-Reports are written to /app/reports inside the container.
-
-    python scripts/e2e/04_cli_mock.py
-"""
+"""04 - Offline loop inside the container: evals, LLM-as-a-judge swarm, improver."""
 
 from __future__ import annotations
 

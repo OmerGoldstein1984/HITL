@@ -1,21 +1,4 @@
-"""In-process async pub/sub for review events (feeds the SSE review stream).
-
-    bus = get_bus()                          # one shared bus per process
-    bus.publish(ReviewEvent(...))            # sync, non-blocking, never raises
-
-    async with bus.subscribe() as events:    # registered immediately
-        async for event in events:           # ReviewEvent
-            ...
-
-Each subscriber owns a bounded `asyncio.Queue` on the event loop it subscribed from.
-When a queue is full the oldest event is dropped (a slow SSE client loses old events,
-never blocks the pipeline). `publish` may be called from any thread: delivery is handed
-to the subscriber's loop with `call_soon_threadsafe` when the caller is not on that loop.
-A subscriber whose loop has closed is dropped on the next publish.
-
-Always leave a subscription with `async with` or `await sub.aclose()`; breaking out of
-`async for` alone does not unsubscribe.
-"""
+"""In-process async pub/sub for review events (feeds the SSE review stream)."""
 
 from __future__ import annotations
 
@@ -42,18 +25,12 @@ __all__ = [
 log = get_logger(__name__)
 
 DEFAULT_MAXSIZE: Final = 100
-"""Events buffered per subscriber before the oldest is dropped."""
 
 EventType = Literal["review.created", "review.resolved"]
 
 
 class ReviewEvent(BaseModel):
-    """A change in the review queue.
-
-    `review.created` is also sent when a re-triage updates a pending item (same
-    `review_id`), so consumers should upsert by `review_id`. For `review.resolved`,
-    `severity` is the reviewer's severity.
-    """
+    """A change in the review queue."""
 
     type: EventType
     review_id: str
@@ -64,7 +41,7 @@ class ReviewEvent(BaseModel):
 
 
 class Subscription:
-    """One subscriber: an async iterator of events. Create with `EventBus.subscribe()`."""
+    """One subscriber: an async iterator of events."""
 
     def __init__(self, bus: EventBus, maxsize: int) -> None:
         self._bus = bus
@@ -76,7 +53,6 @@ class Subscription:
     def closed(self) -> bool:
         return self._closed
 
-    # Called by the bus, from any thread.
     def _offer(self, event: ReviewEvent) -> None:
         try:
             running: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
@@ -85,9 +61,8 @@ class Subscription:
         if running is self._loop:
             self._put(event)
         else:
-            self._loop.call_soon_threadsafe(self._put, event)  # RuntimeError if loop closed
+            self._loop.call_soon_threadsafe(self._put, event)
 
-    # Runs on the subscriber's loop.
     def _put(self, event: ReviewEvent | None) -> None:
         if self._closed and event is not None:
             return
@@ -103,12 +78,12 @@ class Subscription:
         if self._closed and self._queue.empty():
             raise StopAsyncIteration
         event = await self._queue.get()
-        if event is None:  # close sentinel
+        if event is None:
             raise StopAsyncIteration
         return event
 
     async def aclose(self) -> None:
-        """Unsubscribe. Wakes a pending `__anext__`, which then ends the iteration."""
+        """Unsubscribe."""
         if self._closed:
             return
         self._closed = True
@@ -151,20 +126,20 @@ class EventBus:
         return self._dropped
 
     def subscribe(self) -> Subscription:
-        """Register a subscriber on the running loop. Must be called inside a coroutine."""
+        """Register a subscriber on the running loop."""
         sub = Subscription(self, self._maxsize)
         with self._lock:
             self._subs.add(sub)
         return sub
 
     def publish(self, event: ReviewEvent) -> None:
-        """Deliver to every subscriber. Never blocks, never raises."""
+        """Deliver to every subscriber."""
         with self._lock:
             subs = list(self._subs)
         for sub in subs:
             try:
                 sub._offer(event)
-            except RuntimeError:  # the subscriber's loop is closed
+            except RuntimeError:
                 self._remove(sub)
             except Exception:
                 log.exception("event delivery failed", extra={"event": event.type})

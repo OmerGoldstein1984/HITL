@@ -1,18 +1,4 @@
-"""Deterministic YAML rule engine.
-
-Pipeline use (T6):
-
-    pre = engine.pre(ticket)                 # before the LLM
-    result = agent.triage(ticket, ...)       # AI output
-    post = engine.post(ticket, result, pre)  # cumulative: pre + post rules
-    final = engine.apply(result, pre, post)  # severity clamped, applied_rules merged
-
-`post.require_human` feeds the HITL gate's RULE trigger, and `post.severity_floor`
-feeds its DISAGREEMENT trigger (floor vs AI severity gap, computed by the gate).
-
-Severity clamping order in `apply`: force > floor > cap. A floor more severe than a cap
-wins, and `FLOOR_OVER_CAP` is added to `applied_rules` so the conflict is visible.
-"""
+"""Deterministic guardrails from rules.yaml: floors, caps, forced severity, and mandatory review."""
 
 from __future__ import annotations
 
@@ -54,7 +40,6 @@ __all__ = [
 ]
 
 FLOOR_OVER_CAP = "conflict:floor_over_cap"
-"""Marker added to `applied_rules` when a severity floor overrides a conflicting cap."""
 
 
 class RuleConfigError(ValueError):
@@ -62,11 +47,8 @@ class RuleConfigError(ValueError):
 
 
 class RuleStage(StrEnum):
-    PRE = "pre"  # sees the ticket only
-    POST = "post"  # sees the ticket and the AI result
-
-
-# --- Outcome -----------------------------------------------------------------
+    PRE = "pre"
+    POST = "post"
 
 
 def _most_severe(a: Severity | None, b: Severity | None) -> Severity | None:
@@ -80,8 +62,7 @@ def _union(a: list[str], b: list[str]) -> list[str]:
 
 
 class RuleOutcome(BaseModel):
-    """What the rules decided. Severity fields: when several rules set one, the most
-    severe value wins (for caps that is the least restrictive, the safe choice)."""
+    """Combined effect of matched rules: severity floor/cap/force, review reasons, tags."""
 
     severity_floor: Severity | None = None
     severity_cap: Severity | None = None
@@ -91,7 +72,7 @@ class RuleOutcome(BaseModel):
     tags: list[str] = []
 
     def merge(self, other: RuleOutcome) -> RuleOutcome:
-        """Combine two outcomes. Order-preserving and idempotent (merging twice is safe)."""
+        """Combine two outcomes."""
         reasons = {h.reason for h in self.require_human}
         return RuleOutcome(
             severity_floor=_most_severe(self.severity_floor, other.severity_floor),
@@ -106,11 +87,7 @@ class RuleOutcome(BaseModel):
         )
 
 
-# --- Rule schema -------------------------------------------------------------
-
-
 def _as_list(value: Any) -> Any:
-    """Let YAML give a single value or a list for list-typed conditions."""
     return [value] if isinstance(value, str) else value
 
 
@@ -124,12 +101,12 @@ class _Strict(BaseModel):
 
 
 class RuleCondition(_Strict):
-    """All given conditions must hold (AND). Each list condition matches any item (OR)."""
+    """All given conditions must hold (AND)."""
 
-    keywords_any: list[str] | None = None  # case-insensitive, word-boundary, subject + body
+    keywords_any: list[str] | None = None
     customer_tier: list[CustomerTier] | None = None
-    severity: list[Severity] | None = None  # severity after pre clamps, post stage only
-    category: list[Category] | None = None  # AI category, post stage only
+    severity: list[Severity] | None = None
+    category: list[Category] | None = None
 
     _patterns: list[re.Pattern[str]] = PrivateAttr(default_factory=list)
 
@@ -165,10 +142,12 @@ class RuleCondition(_Strict):
 
 
 class RuleAction(_Strict):
+    """What a matched rule does (floor, cap, force severity, require a human, tag)."""
+
     severity_floor: Severity | None = None
     severity_cap: Severity | None = None
     force_severity: Severity | None = None
-    require_human: str | None = None  # reason shown to the reviewer
+    require_human: str | None = None
     tag: str | None = None
 
     @model_validator(mode="after")
@@ -179,6 +158,8 @@ class RuleAction(_Strict):
 
 
 class Rule(_Strict):
+    """One YAML rule: id, stage (pre/post), when-conditions, then-actions."""
+
     id: str
     stage: RuleStage
     description: str
@@ -209,9 +190,6 @@ class Rule(_Strict):
         )
 
 
-# --- Engine ------------------------------------------------------------------
-
-
 def _parse(text: str, source: str) -> list[Rule]:
     try:
         data = yaml.safe_load(text)
@@ -240,7 +218,7 @@ def _parse(text: str, source: str) -> list[Rule]:
 
 
 class RuleEngine:
-    """Evaluates rules in file order. Pure: no I/O after loading."""
+    """Evaluates rules in file order."""
 
     def __init__(self, rules: list[Rule]) -> None:
         self._rules = list(rules)
@@ -272,26 +250,16 @@ class RuleEngine:
         return outcome
 
     def pre(self, ticket: Ticket) -> RuleOutcome:
-        """Rules that see only the ticket (before the LLM)."""
+        """Rules on the raw ticket, before the LLM (e.g. outage keywords => floor SEV1)."""
         return self._run(RuleStage.PRE, ticket, None)
 
     def post(self, ticket: Ticket, result: TriageResult, pre: RuleOutcome) -> RuleOutcome:
-        """Rules that see the AI result. Returns the cumulative outcome: `pre` merged
-        with every post rule that fired.
-
-        Post rules match on the severity after pre rules clamp it, not the raw AI
-        answer: AI SEV2 raised to SEV1 by a pre floor must still hit a rule that
-        guards SEV1 (e.g. `enterprise-sev1-confirm`, which blocks paging).
-        """
+        """Rules that also see the AI result (e.g. enterprise SEV1 => human confirms)."""
         clamped = self.apply(result, pre, RuleOutcome())
         return pre.merge(self._run(RuleStage.POST, ticket, clamped))
 
     def apply(self, result: TriageResult, pre: RuleOutcome, post: RuleOutcome) -> TriageResult:
-        """Return a copy of `result` with severity clamped and `applied_rules` merged.
-
-        Order: force wins outright; otherwise the cap lowers severity, then the floor
-        raises it, so a floor beats a conflicting cap (recorded as `FLOOR_OVER_CAP`).
-        """
+        """Clamp the AI severity into the rules' floor/cap; a floor wins over a cap."""
         rules = pre.merge(post)
         applied = _union(result.applied_rules, rules.applied_rules)
         floor, cap = rules.severity_floor, rules.severity_cap

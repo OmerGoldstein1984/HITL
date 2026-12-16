@@ -1,8 +1,4 @@
-"""Shared contract: every typed model and the app settings.
-
-All packages import from here (`from triage_hitl.models import X`). Changing a field
-here is a contract change: the spec requires asking first for `TriageResult`.
-"""
+"""Domain vocabulary: tickets, severities, triage results, HITL review items, settings."""
 
 from __future__ import annotations
 
@@ -27,31 +23,38 @@ __all__ = [
     "Ticket",
     "TriageResult",
     "TriggerHit",
+    "as_utc",
     "utcnow",
 ]
 
 
 def utcnow() -> datetime:
-    """Timezone-aware current UTC time. Use for every timestamp default."""
+    """Timezone-aware current UTC time."""
     return datetime.now(UTC)
 
 
-# --- Enums -------------------------------------------------------------------
+def as_utc(value: datetime) -> datetime:
+    """SQLite drops tzinfo; treat naive datetimes read back from it as UTC."""
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
 
 class Severity(StrEnum):
-    SEV1 = "sev1"  # customer-facing outage
+    """Incident severity: SEV1 = outage/critical (page now) .. SEV4 = question/noise."""
+
+    SEV1 = "sev1"
     SEV2 = "sev2"
     SEV3 = "sev3"
-    SEV4 = "sev4"  # noise / question
+    SEV4 = "sev4"
 
     @property
     def rank(self) -> int:
-        """1 for SEV1 (most severe) .. 4 for SEV4. Gap math: abs(a.rank - b.rank)."""
+        """1 for SEV1 (most severe) .. 4 for SEV4."""
         return int(self.value.removeprefix("sev"))
 
 
 class Category(StrEnum):
+    """What kind of problem the ticket describes."""
+
     OUTAGE = "outage"
     PERFORMANCE = "performance"
     BUG = "bug"
@@ -65,24 +68,25 @@ class Category(StrEnum):
 
 
 class CustomerTier(StrEnum):
+    """Customer plan; enterprise tickets get stricter rules."""
+
     ENTERPRISE = "enterprise"
     PRO = "pro"
     FREE = "free"
 
 
 class HitlTrigger(StrEnum):
-    AI_FLAGGED = "ai_flagged"  # model set needs_human
+    """Why a ticket goes to a human: AI unsure, low confidence, a rule, or AI-vs-rules clash."""
+
+    AI_FLAGGED = "ai_flagged"
     LOW_CONFIDENCE = "low_confidence"
-    RULE = "rule"  # a rule demanded review
-    DISAGREEMENT = "disagreement"  # rules vs AI severity gap >= 2
+    RULE = "rule"
+    DISAGREEMENT = "disagreement"
 
 
 class ReviewStatus(StrEnum):
     PENDING = "pending"
     RESOLVED = "resolved"
-
-
-# --- Domain ------------------------------------------------------------------
 
 
 class Customer(BaseModel):
@@ -92,17 +96,19 @@ class Customer(BaseModel):
 
 
 class Ticket(BaseModel):
+    """A support ticket as it arrives from a customer."""
+
     id: str
     customer_id: str
     customer_tier: CustomerTier
     subject: str
     body: str
     created_at: datetime = Field(default_factory=utcnow)
-    source: str = "api"  # intake channel: api, jsonl, simulator, seed
+    source: str = "api"
 
 
 class TriageResult(BaseModel):
-    """AI output. The LLM response is validated into this class, never used as a dict."""
+    """The triage decision: severity, category, owning team, confidence, and why."""
 
     ticket_id: str
     severity: Severity
@@ -112,16 +118,20 @@ class TriageResult(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0)
     rationale: str
     applied_rules: list[str] = []
-    needs_human: bool = False  # set by the AI itself
+    needs_human: bool = False
     needs_human_reason: str | None = None
 
 
 class TriggerHit(BaseModel):
+    """One HITL trigger with a human-readable reason."""
+
     trigger: HitlTrigger
     reason: str
 
 
 class ReviewItem(BaseModel):
+    """A ticket waiting in (or resolved from) the human review queue."""
+
     id: str
     ticket: Ticket
     result: TriageResult
@@ -131,6 +141,8 @@ class ReviewItem(BaseModel):
 
 
 class ReviewDecision(BaseModel):
+    """What the human reviewer decided; becomes a new labeled training/eval example."""
+
     review_id: str
     severity: Severity
     category: Category
@@ -154,7 +166,7 @@ class EvalRecord(BaseModel):
     expected_category: Category
     expected_team: str
     notes: str | None = None
-    source: str | None = None  # label provenance: synthetic, human_review, ...
+    source: str | None = None
 
     def to_ticket(self) -> Ticket:
         return Ticket(
@@ -168,11 +180,8 @@ class EvalRecord(BaseModel):
         )
 
 
-# --- Settings ----------------------------------------------------------------
-
-
 class Settings(BaseSettings):
-    """App settings. `TRIAGE_*` env vars, plus un-prefixed provider keys."""
+    """Runtime config from env/.env: thresholds, model, DB path, API keys."""
 
     model_config = SettingsConfigDict(
         env_prefix="TRIAGE_",
@@ -194,6 +203,12 @@ class Settings(BaseSettings):
         default=None, validation_alias="LANGFUSE_SECRET_KEY"
     )
     langfuse_host: str | None = Field(default=None, validation_alias="LANGFUSE_HOST")
+
+    def threshold_for(self, severity: Severity) -> float:
+        """Minimum AI confidence to skip human review: stricter for SEV1."""
+        if severity is Severity.SEV1:
+            return self.sev1_confidence_threshold
+        return self.confidence_threshold
 
     @property
     def langfuse_enabled(self) -> bool:

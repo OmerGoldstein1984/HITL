@@ -1,10 +1,4 @@
-"""FastAPI application. Routers live in `api/routes/`; each later task owns its router.
-
-Startup (lifespan): JSON logging, SQLite tables, and one `TriagePipeline` on
-`app.state.pipeline` (routes get it via `Depends(get_pipeline)`). A missing
-`NVIDIA_API_KEY` does not stop startup; triage requests then return 503.
-Shutdown: flush the tracer.
-"""
+"""FastAPI app: ticket intake, live review page (SSE), and health check."""
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -22,9 +16,10 @@ __all__ = ["app", "get_pipeline", "lifespan"]
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Build the pipeline once at startup; flush traces on shutdown."""
     configure_logging()
     if getattr(app.state, "pipeline", None) is None:
-        app.state.pipeline = build_pipeline(Settings())  # init_db runs inside
+        app.state.pipeline = build_pipeline(Settings())
     try:
         yield
     finally:

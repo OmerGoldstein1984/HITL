@@ -1,19 +1,4 @@
-"""`triage improve`: propose fixes from an eval report, or apply one a human approved.
-
-    triage improve --report reports/latest.json [--decisions d.jsonl] [--mock]
-        -> reports/proposals/<id>.json per proposal, a summary on stdout.
-           No source file is changed.
-    triage improve --apply <id>
-        -> writes that proposal's rules.yaml or new prompt version file.
-           Refuses rejected, unknown, already applied, or stale proposals.
-
-Prompt versions are selected by `TRIAGE_PROMPT_VERSION` (`Settings.prompt_version`,
-default `v1`). Applying a prompt proposal only adds `triage_<version>.md`; it is not
-used until that setting names it.
-
-Exit codes: 0 on success; 1 for a missing/invalid report, missing API key without
-`--mock`, or a refused `--apply`.
-"""
+"""`triage improve`: propose fixes from an eval report, or apply one a human approved."""
 
 from __future__ import annotations
 
@@ -79,7 +64,7 @@ def _fmt(value: float | None) -> str:
     return "n/a" if value is None else f"{value:.3f}"
 
 
-def improve(  # the name is fixed by cli.py's dispatch
+def improve(
     report: Path,
     apply: str | None,
     mock: bool = False,
@@ -95,7 +80,7 @@ def improve(  # the name is fixed by cli.py's dispatch
     target_metric: str = DEFAULT_TARGET,
     max_proposals: int = DEFAULT_MAX_PROPOSALS,
 ) -> None:
-    """CLI entry (`triage improve`). Test seams are keyword-only."""
+    """CLI: propose fixes from an eval report, or apply one a human approved (--apply ID)."""
     proposals_dir = proposals_dir or report.parent / "proposals"
     rules_path = rules_path or default_rules_path()
     prompts_dir = prompts_dir or default_prompts_dir()
@@ -150,7 +135,7 @@ def improve(  # the name is fixed by cli.py's dispatch
     for p in proposals:
         path = proposals_dir / f"{p.id}.json"
         if path.is_file() and _was_applied(path):
-            continue  # keep the record of an applied proposal
+            continue
         path.write_text(p.model_dump_json(indent=2) + "\n", encoding="utf-8")
     typer.echo(format_run(summary, proposals, proposals_dir, target_metric))
 
@@ -189,9 +174,6 @@ def format_run(
         "no source files were changed. Review a proposal's diff, then: triage improve --apply <id>",
     ]
     return "\n".join(lines)
-
-
-# --- Apply -------------------------------------------------------------------
 
 
 def _load(path: Path) -> ProposalRecord:

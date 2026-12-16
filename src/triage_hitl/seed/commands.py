@@ -1,14 +1,4 @@
-"""`triage seed` and `triage simulate`.
-
-    seed()                                   # customers + history into SQLite, idempotent
-    simulate(rate="1/s", limit=None, url="http://localhost:8000")
-
-Data directory (holds `seed/`): `TRIAGE_DATA_DIR` if set, else `./data` in the current
-directory, else the repo's `data/` next to the source tree (editable installs).
-
-Stream rows may carry private keys starting with `_` (`_expect`: the HITL trigger the row
-is designed to hit). They are documentation only and are stripped before posting.
-"""
+"""`triage seed` and `triage simulate`."""
 
 from __future__ import annotations
 
@@ -56,18 +46,15 @@ DATA_DIR_ENV: Final = "TRIAGE_DATA_DIR"
 _REPO_DATA: Final = Path(__file__).resolve().parents[3] / "data"
 _RATE_RE: Final = re.compile(r"^\s*(\d+(?:\.\d+)?|\.\d+)\s*/\s*(s|sec|m|min|h|hr)\s*$")
 _UNIT_SECONDS: Final = {"s": 1.0, "sec": 1.0, "m": 60.0, "min": 60.0, "h": 3600.0, "hr": 3600.0}
-_TIMEOUT_S: Final = 60.0  # one POST runs a full LLM triage
+_TIMEOUT_S: Final = 60.0
 
 
 class SeedDataError(RuntimeError):
     """Seed data directory or files are missing or invalid."""
 
 
-# --- data files ------------------------------------------------------------------------
-
-
 def resolve_data_dir() -> Path:
-    """The directory that holds `seed/`. See the module docstring for the order."""
+    """The directory that holds `seed/`."""
     env = os.environ.get(DATA_DIR_ENV)
     if env:
         path = Path(env)
@@ -126,12 +113,9 @@ def strip_private(row: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in row.items() if not k.startswith("_")}
 
 
-# --- seed -------------------------------------------------------------------------------
-
-
 class SeedCounts(NamedTuple):
-    customers: int  # rows in the file
-    new_customers: int  # not in the db before this run
+    customers: int
+    new_customers: int
     history: int
     new_history: int
 
@@ -142,8 +126,7 @@ def _fail(message: str, code: int = 1) -> typer.Exit:
 
 
 def seed(*, data_dir: Path | None = None, settings: Settings | None = None) -> SeedCounts:
-    """Load customers and resolved history into SQLite. Idempotent: rows are upserted by
-    id, so a second run adds nothing new."""
+    """Load demo customers and resolved ticket history into SQLite."""
     try:
         seed_dir = (data_dir or resolve_data_dir()) / "seed"
         customers = load_customers(seed_dir)
@@ -175,9 +158,6 @@ def seed(*, data_dir: Path | None = None, settings: Settings | None = None) -> S
     return counts
 
 
-# --- simulate ---------------------------------------------------------------------------
-
-
 def parse_rate(rate: str) -> float:
     """`"2/s"`, `"30/m"`, `"0.5/s"`, `"3600/h"` -> seconds between tickets."""
     match = _RATE_RE.match(rate)
@@ -194,11 +174,10 @@ class SimulateSummary(NamedTuple):
     ok: int
     failed: int
     paged: int
-    review: int  # accepted tickets with at least one HITL trigger
+    review: int
 
 
 def _describe(resp: httpx.Response) -> tuple[bool, bool, bool, str]:
-    """(ok, paged, needs_review, detail) for one POST response."""
     try:
         data = resp.json()
     except ValueError:
@@ -226,12 +205,7 @@ def simulate(
     sleep: Callable[[float], None] = time.sleep,
     data_dir: Path | None = None,
 ) -> SimulateSummary:
-    """POST each demo stream row (private keys stripped) to `{url}/tickets`, once.
-
-    Waits `1/rate` between posts (an upper bound on the rate: each POST also waits for
-    the triage). Individual failures are reported and skipped. Exit codes: 2 for bad
-    options, 1 if the server is unreachable at start or any ticket failed.
-    """
+    """POST each demo stream row to {url}/tickets at a fixed rate, like live traffic."""
     try:
         interval = parse_rate(rate)
     except ValueError as exc:

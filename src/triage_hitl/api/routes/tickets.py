@@ -18,8 +18,7 @@ PipelineDep = Annotated[TriagePipeline, Depends(get_pipeline)]
 
 @router.post("", status_code=status.HTTP_201_CREATED)
 async def create_ticket(body: TicketIn, pipeline: PipelineDep) -> PipelineOutcome:
-    """Triage one ticket. Missing `customer_tier` is looked up from the customer
-    store, else `free`. 503 if the LLM is not configured."""
+    """Triage one ticket (fills tier from the customer table); 503 if the LLM key is missing."""
     tier = None
     if body.customer_tier is None and pipeline.engine is not None:
         customer = get_customer(pipeline.engine, body.customer_id)

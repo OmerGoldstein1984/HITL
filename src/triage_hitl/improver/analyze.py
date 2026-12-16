@@ -1,20 +1,4 @@
-"""Failure analysis: an eval report (plus optional human decisions) into failure clusters.
-
-    report = load_report(Path("reports/latest.json"))
-    decisions = load_decisions(Path("exports/decisions.jsonl"))   # optional
-    summary = analyze(report, decisions)
-    text = format_summary(summary)            # compact text for the improver prompt
-
-Pure and deterministic: same inputs, same clusters in the same order. Cluster kinds:
-
-- `severity_pair`: expected -> got severity on wrong-severity tickets.
-- `rule_override`: a rule moved the AI's severity and the final severity is wrong
-  (`got != raw_ai`). The rule is the likely cause, not the model.
-- `category_pair`: expected -> got category on wrong-category tickets.
-- `tier`: wrong-severity tickets per customer tier.
-- `judge_disagreement`: swarm judges split or outvoted the system (only with a swarm).
-- `human_correction`: an exported human decision disagrees with the report's severity.
-"""
+"""Failure analysis: an eval report (plus optional human decisions) into failure clusters."""
 
 from __future__ import annotations
 
@@ -101,9 +85,6 @@ class FailureSummary(BaseModel):
     clusters: list[Cluster]
 
 
-# --- Loading -----------------------------------------------------------------
-
-
 def load_report(path: Path) -> EvalReport:
     if not path.is_file():
         raise AnalysisError(f"report not found: {path}")
@@ -135,9 +116,6 @@ def headline(values: object) -> dict[str, float | None]:
         value = getattr(values, name, None)
         out[name] = float(value) if isinstance(value, int | float) else None
     return out
-
-
-# --- Clustering --------------------------------------------------------------
 
 
 def _clip(text: str) -> str:
@@ -196,7 +174,7 @@ def analyze(
     max_examples: int = DEFAULT_EXAMPLES,
     min_count: int = 1,
 ) -> FailureSummary:
-    """Cluster the report's failures. Clusters smaller than `min_count` are dropped."""
+    """Group eval failures into clusters (by kind, rule, tier, keyword) for the improver."""
     b = _Builder(max_examples)
     failures = sorted(report.failures, key=lambda f: f.ticket_id)
     for f in failures:
@@ -293,9 +271,6 @@ def analyze(
         human_decisions=len(decisions),
         clusters=[c for c in b.clusters() if c.count >= min_count],
     )
-
-
-# --- Text --------------------------------------------------------------------
 
 
 def _fmt(value: float | None) -> str:

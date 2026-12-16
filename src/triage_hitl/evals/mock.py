@@ -1,10 +1,4 @@
-"""`MockClassifier`: deterministic keyword triage for `triage eval --mock`. No network.
-
-It exists to exercise the eval harness end to end, not to be accurate. It is a fair
-keyword baseline: right on plainly worded tickets, wrong on many hard cases (tone,
-sarcasm, mixed signals), so metrics are non-trivial. Its numbers say nothing about the
-real model.
-"""
+"""`MockClassifier`: deterministic keyword triage for `triage eval --mock`."""
 
 from __future__ import annotations
 
@@ -24,7 +18,6 @@ def _pattern(*phrases: str) -> re.Pattern[str]:
     return re.compile("|".join(rf"\b{p}" for p in phrases), re.IGNORECASE)
 
 
-# Category signals, checked in order: the first match wins.
 _CATEGORY_SIGNALS: Final[list[tuple[Category, re.Pattern[str]]]] = [
     (
         Category.SECURITY,
@@ -217,7 +210,7 @@ _PAYMENTS_AREA: Final = _pattern("invoice", "receipt")
 
 
 class MockClassifier:
-    """Satisfies the pipeline's `Classifier` protocol with keyword heuristics."""
+    """Offline keyword classifier so evals and demos run without an API key."""
 
     prompt_version = MOCK_MODEL
 

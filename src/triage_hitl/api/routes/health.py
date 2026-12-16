@@ -1,4 +1,4 @@
-"""Health check. Owned by T1."""
+"""Health check."""
 
 from fastapi import APIRouter
 

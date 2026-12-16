@@ -1,14 +1,4 @@
-"""Tiny helpers shared by the e2e scripts. Standard library only, so the scripts run
-with any Python 3.10+ on the host, no install needed.
-
-Every check prints one line:
-
-    PASS  <case id>  <what is tested>
-          expect: ...   got: ...
-
-Target: E2E_BASE_URL if set, else http://localhost:<APP_PORT>, where APP_PORT comes
-from the environment or the repo's .env (the port docker compose publishes), else 8000.
-"""
+"""Tiny helpers shared by the e2e scripts."""
 
 from __future__ import annotations
 
@@ -26,7 +16,6 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def _app_port() -> str:
-    """APP_PORT from the environment, else from .env (only that key is read)."""
     if os.environ.get("APP_PORT"):
         return os.environ["APP_PORT"]
     env_file = ROOT / ".env"
@@ -40,7 +29,6 @@ def _app_port() -> str:
 BASE_URL = os.environ.get("E2E_BASE_URL", f"http://localhost:{_app_port()}").rstrip("/")
 TIMEOUT_S = float(os.environ.get("E2E_TIMEOUT_S", "60"))
 
-# Windows consoles default to a legacy code page; model output may hold any character.
 for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
         _stream.reconfigure(encoding="utf-8", errors="replace")
@@ -62,7 +50,7 @@ class Response:
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args: Any, **kwargs: Any) -> None:
-        return None  # keep 303 visible to the test
+        return None
 
 
 _opener = urllib.request.build_opener(_NoRedirect)
@@ -155,8 +143,7 @@ def require_app(report: Report) -> None:
 
 
 def llm_available() -> bool:
-    """True if POST /tickets can reach the LLM. A body that fails validation is not
-    enough (422 comes before the LLM), so send a tiny real ticket."""
+    """True if POST /tickets can reach the LLM."""
     resp = request(
         "POST",
         "/tickets",
@@ -174,7 +161,7 @@ def llm_available() -> bool:
 def triage(
     subject: str, body: str, customer_id: str = "cus_e2e", tier: str | None = "free"
 ) -> tuple[str, Response]:
-    """POST one ticket with a fresh id. Returns (ticket id, response)."""
+    """POST one ticket with a fresh id."""
     ticket_id = new_id()
     payload: dict[str, Any] = {
         "id": ticket_id,
@@ -201,6 +188,5 @@ def short(outcome: dict[str, Any]) -> str:
     )
     reason = r.get("needs_human_reason") or ""
     if reason.startswith(("llm_error", "invalid_output")):
-        # The AI timed out or answered badly: the pipeline used its safe default.
         line += f"  [AI fail-safe used: {reason}]"
     return line

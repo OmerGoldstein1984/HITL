@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Triage-HITL: AI ticket triage with a human in the loop</title>
+<style>
+  :root {
+    --bg: #f7f7f5; --card: #ffffff; --ink: #1d1d1f; --muted: #5f6368; --line: #e3e3df;
+    --accent: #2b59c3; --sev1: #c0392b; --sev2: #d35400; --sev3: #b7950b; --sev4: #5d6d7e;
+    --ok: #1e8449; --warn: #b9770e;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #151517; --card: #1f1f22; --ink: #ececec; --muted: #a0a0a6; --line: #333338; --accent: #7aa2ff; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 16px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 1040px; margin: 0 auto; padding: 48px 24px 80px; }
+  h1 { font-size: 2.2rem; margin: 0 0 8px; letter-spacing: -0.02em; }
+  h2 { font-size: 1.35rem; margin: 48px 0 14px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+  h3 { font-size: 1.02rem; margin: 0 0 6px; }
+  p { margin: 0 0 12px; }
+  .lead { font-size: 1.12rem; color: var(--muted); max-width: 760px; }
+  .tags { display: flex; flex-wrap: wrap; gap: 6px; margin: 18px 0 0; }
+  .tag { font-size: .8rem; padding: 3px 9px; border: 1px solid var(--line); border-radius: 999px; background: var(--card); }
+  .grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; }
+  .card p { color: var(--muted); font-size: .94rem; margin: 0; }
+  .flow { display: flex; flex-wrap: wrap; align-items: stretch; gap: 8px; }
+  .step { flex: 1 1 140px; background: var(--card); border: 1px solid var(--line); border-top: 3px solid var(--accent);
+          border-radius: 8px; padding: 10px 12px; font-size: .9rem; }
+  .step b { display: block; font-size: .95rem; margin-bottom: 2px; }
+  .step span { color: var(--muted); }
+  .arrow { align-self: center; color: var(--muted); font-size: 1.2rem; }
+  .outcomes { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); margin-top: 12px; }
+  .out { border-radius: 8px; padding: 10px 12px; font-size: .92rem; background: var(--card); border: 1px solid var(--line); }
+  .out.review { border-left: 4px solid var(--warn); }
+  .out.page { border-left: 4px solid var(--sev1); }
+  .out.done { border-left: 4px solid var(--ok); }
+  table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--line);
+          border-radius: 10px; overflow: hidden; font-size: .93rem; }
+  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-weight: 600; background: color-mix(in srgb, var(--card) 85%, var(--line)); }
+  tr:last-child td { border-bottom: 0; }
+  td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .sev { font-weight: 700; }
+  .s1 { color: var(--sev1); } .s2 { color: var(--sev2); } .s3 { color: var(--sev3); } .s4 { color: var(--sev4); }
+  .pass { color: var(--ok); font-weight: 600; } .miss { color: var(--sev1); font-weight: 600; }
+  code { font: .88em ui-monospace, SFMono-Regular, Consolas, monospace; background: color-mix(in srgb, var(--card) 70%, var(--line));
+         padding: 1px 5px; border-radius: 4px; }
+  .loop { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); counter-reset: n; }
+  .loop div { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; font-size: .9rem; }
+  .loop div::before { counter-increment: n; content: counter(n); display: inline-block; width: 22px; height: 22px;
+                      border-radius: 50%; background: var(--accent); color: #fff; text-align: center; font-size: .78rem;
+                      line-height: 22px; margin-right: 6px; font-weight: 700; }
+  dl.gloss { display: grid; grid-template-columns: max-content 1fr; gap: 6px 18px; margin: 0; }
+  dl.gloss dt { font-weight: 600; }
+  dl.gloss dd { margin: 0; color: var(--muted); }
+  blockquote { margin: 0; padding: 14px 18px; border-left: 4px solid var(--accent); background: var(--card);
+               border-radius: 0 8px 8px 0; font-size: 1.05rem; }
+  footer { margin-top: 56px; color: var(--muted); font-size: .85rem; }
+</style>
+</head>
+<body>
+<main>
+
+<header>
+  <h1>Triage-HITL</h1>
+  <p class="lead">AI support-ticket triage that never pages on a guess. An LLM classifies each ticket, deterministic rules fence it in, uncertain cases go to a live human review queue, and every change to the system is measured on labeled data before a human applies it.</p>
+  <div class="tags">
+    <span class="tag">Python 3.12</span><span class="tag">FastAPI</span><span class="tag">Pydantic v2</span>
+    <span class="tag">NVIDIA NIM LLM</span><span class="tag">Langfuse tracing</span><span class="tag">SSE live UI</span>
+    <span class="tag">SQLite / SQLModel</span><span class="tag">LLM-as-a-judge</span><span class="tag">Docker + CI/CD</span>
+    <span class="tag">324 tests · mypy strict</span>
+  </div>
+</header>
+
+<h2>The business problem</h2>
+<p>A B2B SaaS company receives hundreds of support tickets a day. Each needs a <b>severity</b>, a <b>category</b> and an owning <b>team</b>. The costs are asymmetric:</p>
+<div class="grid">
+  <div class="card"><h3>Missed emergency</h3><p>An outage filed as a minor bug: the site stays down, customers churn, enterprise SLAs pay out credits.</p></div>
+  <div class="card"><h3>False alarm</h3><p>A how-to question pages an engineer at 3 a.m.: alert fatigue, and real alerts start getting ignored.</p></div>
+  <div class="card"><h3>Too much manual work</h3><p>If every ticket goes to a human, the AI saves nothing. Target: humans review at most 25%.</p></div>
+</div>
+
+<h2>Severity levels</h2>
+<table>
+  <tr><th>Level</th><th>Meaning</th><th>Action</th></tr>
+  <tr><td class="sev s1">SEV1</td><td>Outage or data loss for many users</td><td>Page on-call now</td></tr>
+  <tr><td class="sev s2">SEV2</td><td>Core feature broken, no workaround; or an enterprise customer blocked</td><td>Page on-call</td></tr>
+  <tr><td class="sev s3">SEV3</td><td>Limited impact or a workaround exists</td><td>Normal backlog</td></tr>
+  <tr><td class="sev s4">SEV4</td><td>Question, how-to, feature request, noise</td><td>Answer when there is time</td></tr>
+</table>
+
+<h2>How one ticket flows</h2>
+<div class="flow">
+  <div class="step"><b>Intake</b><span><code>POST /tickets</code>, tier looked up</span></div><div class="arrow">→</div>
+  <div class="step"><b>Pre-rules</b><span>outage words ⇒ floor SEV1; enterprise ≥ SEV3; how-to ≤ SEV4</span></div><div class="arrow">→</div>
+  <div class="step"><b>Enrich</b><span>top-3 similar resolved tickets (TF-IDF)</span></div><div class="arrow">→</div>
+  <div class="step"><b>LLM</b><span>NIM, JSON, temp 0, validated, 1 repair retry, 15 s budget</span></div><div class="arrow">→</div>
+  <div class="step"><b>Post-rules</b><span>clamp to floor/cap; security, legal, enterprise SEV1 ⇒ human</span></div><div class="arrow">→</div>
+  <div class="step"><b>HITL gate</b><span>4 triggers decide if a human must look</span></div>
+</div>
+<div class="outcomes">
+  <div class="out review"><b>Any trigger fired</b> → review queue, appears live on <code>/review</code> via SSE. Never auto-paged.</div>
+  <div class="out page"><b>Confident SEV1 / SEV2</b> → page the on-call engineer.</div>
+  <div class="out done"><b>Confident SEV3 / SEV4</b> → recorded with its team, no human needed.</div>
+</div>
+
+<h2>Layered safety</h2>
+<div class="grid">
+  <div class="card"><h3>Structured output</h3><p>JSON mode plus a strict Pydantic schema: known enums and teams, confidence 0..1.</p></div>
+  <div class="card"><h3>Repair retry</h3><p>Invalid reply? The validation error goes back to the model once.</p></div>
+  <div class="card"><h3>Fail-safe</h3><p>API error, timeout or still invalid: rule floor or SEV2, confidence 0, human review.</p></div>
+  <div class="card"><h3>Rules in YAML</h3><p>Auditable floors, caps and mandatory reviews the business edits without code. Floor beats cap.</p></div>
+  <div class="card"><h3>Prompt-injection guard</h3><p>The prompt tells the model to ignore instructions inside tickets.</p></div>
+  <div class="card"><h3>Paging blockers</h3><p>Independent check: never page with a trigger, an AI flag, a rule demand or low confidence.</p></div>
+</div>
+
+<h2>The four HITL triggers</h2>
+<table>
+  <tr><th>Trigger</th><th>Fires when</th></tr>
+  <tr><td><code>ai_flagged</code></td><td>The model says it needs a human (or the fail-safe fired)</td></tr>
+  <tr><td><code>low_confidence</code></td><td>Confidence below 0.7, or below 0.8 for SEV1</td></tr>
+  <tr><td><code>rule</code></td><td>A post-rule demands review (enterprise SEV1, security, legal)</td></tr>
+  <tr><td><code>disagreement</code></td><td>AI severity is 2+ levels from a rule floor or cap</td></tr>
+</table>
+<p style="margin-top:12px">Reviewers accept or correct on the live page. Resolution is exactly-once (atomic conditional update; a second reviewer gets 409). Decisions export as labeled JSONL and feed the next eval.</p>
+
+<h2>Measuring it: evals and a judge swarm</h2>
+<div class="grid">
+  <div class="card"><h3>Labeled evals</h3><p>150 synthetic tickets with gold labels. Accuracy, per-severity precision/recall/F1, confusion matrix, HITL rate, latency, failure kinds.</p></div>
+  <div class="card"><h3>LLM-as-a-judge swarm</h3><p>N judges with personas (on-call SRE, support lead, skeptic) and different temperatures grade every ticket.</p></div>
+  <div class="card"><h3>Agreement stats</h3><p>Cohen's and quadratic-weighted kappa vs labels, majority vote, pairwise and Fleiss' kappa between judges.</p></div>
+  <div class="card"><h3>Offline mode</h3><p>A deterministic mock LLM and mock judges run the whole loop free, offline and in CI.</p></div>
+</div>
+
+<h2>Improving it: the AI improver loop</h2>
+<div class="loop">
+  <div>Cluster failures from the eval report and human corrections</div>
+  <div>LLM proposes rule changes or a new prompt version</div>
+  <div>Validate through the real rule engine / prompt renderer</div>
+  <div>Re-run the eval on each candidate</div>
+  <div>Accept only if accuracy rises and SEV1 recall does not drop</div>
+  <div>A human applies it with <code>--apply &lt;id&gt;</code></div>
+</div>
+
+<h2>Results, honestly</h2>
+<table>
+  <tr><th>Metric</th><th>Target</th><th>Mock (n=150)</th><th>Live NIM sample (n=12)</th></tr>
+  <tr><td>Severity accuracy</td><td class="num">≥ 0.85</td><td class="num miss">0.727</td><td class="num miss">0.75</td></tr>
+  <tr><td>SEV1 recall</td><td class="num">≥ 0.95</td><td class="num miss">0.55</td><td class="num">1.0 (3 SEV1s)</td></tr>
+  <tr><td>SEV4 precision</td><td class="num">≥ 0.90</td><td class="num miss">0.882</td><td class="num">1.0 (2 predicted)</td></tr>
+  <tr><td>HITL rate</td><td class="num">≤ 0.25</td><td class="num pass">0.14</td><td class="num pass">0.25</td></tr>
+  <tr><td>Low-confidence SEV1 always reviewed</td><td class="num">always</td><td class="num pass">met</td><td class="num pass">met</td></tr>
+  <tr><td>p95 latency</td><td class="num">&lt; 5 s</td><td class="num">n/a</td><td class="num miss">~15 s</td></tr>
+</table>
+<p style="margin-top:12px">Safety guarantees hold and are tested. Quality targets are not met yet: the mock is a keyword baseline and the live sample is small. The eval and improver tooling exists to close exactly this gap.</p>
+
+<h2>Observability and delivery</h2>
+<div class="grid">
+  <div class="card"><h3>Tracing</h3><p>One Langfuse trace per ticket: <code>rules.pre</code>, <code>enrich</code>, <code>llm</code> (tokens), <code>rules.post</code>, <code>gate</code>. No-op fallback without keys.</p></div>
+  <div class="card"><h3>Structured logs</h3><p>JSON lines with ticket id, severity, triggers, paged, trace id, latency.</p></div>
+  <div class="card"><h3>Ship</h3><p>Docker Compose (app + Langfuse + Postgres), GitHub Actions CI and CD with SSH deploy and rollback by image tag.</p></div>
+  <div class="card"><h3>Quality gates</h3><p>324 tests, mypy strict, ruff, e2e scripts against the running stack.</p></div>
+</div>
+
+<h2>Key terms</h2>
+<dl class="gloss">
+  <dt>Triage</dt><dd>Assigning severity, category and team to a ticket</dd>
+  <dt>HITL</dt><dd>Human-in-the-loop: people decide uncertain or risky cases</dd>
+  <dt>Floor / cap</dt><dd>Minimum / maximum severity a rule allows</dd>
+  <dt>Fail-safe</dt><dd>Safe default when the AI fails, always reviewed by a human</dd>
+  <dt>RAG / enrichment</dt><dd>Retrieving similar past tickets into the prompt</dd>
+  <dt>Recall / precision</dt><dd>Share of real X found / share of predicted X that is right</dd>
+  <dt>LLM-as-a-judge</dt><dd>An LLM grading another model's output</dd>
+  <dt>Kappa</dt><dd>Rater agreement beyond chance (1 perfect, 0 chance)</dd>
+  <dt>Guard metric</dt><dd>A metric a change may not worsen: SEV1 recall</dd>
+  <dt>SSE</dt><dd>Server-Sent Events: live server-to-browser updates</dd>
+  <dt>Trace / span</dt><dd>One ticket's recording / one step inside it</dd>
+</dl>
+
+<h2>The pitch</h2>
+<blockquote>"An LLM triage system that never pages on a guess: rules fence the model, uncertain cases go to a live human queue, and every change is measured on labeled data before a human applies it."</blockquote>
+
+<footer>Personal portfolio project. All companies, customers and tickets are synthetic. Full write-up: <code>docs/PROJECT.md</code>.</footer>
+</main>
+</body>
+</html>

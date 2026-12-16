@@ -1,29 +1,11 @@
-"""SQLite store (SQLModel): customers, tickets, triage results, and resolved history.
-
-Usage:
-    engine = get_engine(settings)      # cached per database path
-    init_db(engine)                    # create every table (idempotent)
-    upsert_customer(engine, customer)  # idempotent by id
-    add_history(engine, [past, ...])   # idempotent by id
-    save_ticket(engine, ticket)
-    save_triage(engine, result, trace_id=..., triggers=[...], paged=False)
-    get_triage(engine, ticket_id)      # -> StoredTriage | None
-
-Other modules may define their own `SQLModel, table=True` classes on the same engine
-(for example `hitl/queue.py`'s `ReviewRow`). `SQLModel.metadata` is global, so a table
-exists after `init_db` if its module was imported first. `init_db` imports every module
-in `TABLE_MODULES` (skipping ones that do not exist yet) so callers need not care.
-
-JSON columns hold `model_dump(mode="json")` of a Pydantic model and are read back with
-`model_validate`, so callers only ever see typed models, never raw dicts.
-"""
+"""SQLite store (SQLModel): customers, tickets, triage results, and resolved history."""
 
 from __future__ import annotations
 
 import importlib
 import threading
 from collections.abc import Iterable
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Final
 
@@ -41,6 +23,7 @@ from triage_hitl.models import (
     Ticket,
     TriageResult,
     TriggerHit,
+    as_utc,
     utcnow,
 )
 
@@ -67,15 +50,6 @@ __all__ = [
 ]
 
 TABLE_MODULES: Final[tuple[str, ...]] = ("triage_hitl.hitl.queue",)
-"""Modules that define extra tables; `init_db` imports them if they exist."""
-
-
-def _aware(value: datetime) -> datetime:
-    """SQLite drops tzinfo; every stored timestamp is UTC."""
-    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-
-
-# --- Tables ------------------------------------------------------------------
 
 
 class CustomerRow(SQLModel, table=True):
@@ -94,7 +68,7 @@ class TicketRow(SQLModel, table=True):
 
     id: str = Field(primary_key=True)
     customer_id: str = Field(index=True)
-    data: dict[str, Any] = Field(sa_column=Column(JSON, nullable=False))  # Ticket JSON
+    data: dict[str, Any] = Field(sa_column=Column(JSON, nullable=False))
     created_at: datetime = Field(default_factory=utcnow)
 
     def to_model(self) -> Ticket:
@@ -102,12 +76,12 @@ class TicketRow(SQLModel, table=True):
 
 
 class TriageRow(SQLModel, table=True):
-    """Latest triage of a ticket. Re-processing a ticket replaces its row."""
+    """Latest triage of a ticket."""
 
     __tablename__ = "triages"
 
     ticket_id: str = Field(primary_key=True)
-    result: dict[str, Any] = Field(sa_column=Column(JSON, nullable=False))  # TriageResult
+    result: dict[str, Any] = Field(sa_column=Column(JSON, nullable=False))
     triggers: list[dict[str, Any]] = Field(sa_column=Column(JSON, nullable=False))
     paged: bool = False
     trace_id: str | None = None
@@ -130,9 +104,6 @@ class HistoryRow(SQLModel, table=True):
     resolved_at: datetime = Field(default_factory=utcnow)
 
 
-# --- Typed views -------------------------------------------------------------
-
-
 class HistoryTicket(BaseModel):
     """A resolved past ticket (one line of `data/seed/history.jsonl`)."""
 
@@ -148,7 +119,7 @@ class HistoryTicket(BaseModel):
 
 
 class StoredTriage(BaseModel):
-    """What `GET /tickets/{id}` returns: the ticket and its latest triage."""
+    """What GET /tickets/{id} returns: the ticket and its latest triage."""
 
     ticket: Ticket | None
     result: TriageResult
@@ -158,18 +129,12 @@ class StoredTriage(BaseModel):
     created_at: datetime
 
 
-# --- Engine ------------------------------------------------------------------
-
 _engines: dict[str, Engine] = {}
 _engines_lock = threading.Lock()
 
 
 def get_engine(settings: Settings | None = None, *, path: Path | None = None) -> Engine:
-    """Engine for `path` (default `settings.db_path`), cached per resolved path.
-
-    Creates the parent directory. `check_same_thread=False` so FastAPI's threadpool
-    and the event loop can share it.
-    """
+    """Engine for `path` (default `settings.db_path`), cached per resolved path."""
     db_path = path if path is not None else (settings or Settings()).db_path
     key = str(Path(db_path).resolve())
     with _engines_lock:
@@ -190,7 +155,7 @@ def dispose_engines() -> None:
 
 
 def init_db(engine: Engine) -> None:
-    """Create all tables. Imports `TABLE_MODULES` first; safe to call repeatedly."""
+    """Create all tables."""
     for name in TABLE_MODULES:
         try:
             importlib.import_module(name)
@@ -199,9 +164,6 @@ def init_db(engine: Engine) -> None:
             if exc.name not in {name, parent}:
                 raise
     SQLModel.metadata.create_all(engine)
-
-
-# --- Customers -----------------------------------------------------------------
 
 
 def upsert_customer(engine: Engine, customer: Customer) -> None:
@@ -215,9 +177,6 @@ def get_customer(engine: Engine, customer_id: str) -> Customer | None:
     with Session(engine) as session:
         row = session.get(CustomerRow, customer_id)
         return row.to_model() if row else None
-
-
-# --- Tickets and triage ----------------------------------------------------------
 
 
 def save_ticket(engine: Engine, ticket: Ticket) -> None:
@@ -275,15 +234,12 @@ def get_triage(engine: Engine, ticket_id: str) -> StoredTriage | None:
             triggers=[TriggerHit.model_validate(t) for t in row.triggers],
             paged=row.paged,
             trace_id=row.trace_id,
-            created_at=_aware(row.created_at),
+            created_at=as_utc(row.created_at),
         )
 
 
-# --- History -------------------------------------------------------------------
-
-
 def add_history(engine: Engine, items: Iterable[HistoryTicket]) -> int:
-    """Insert or replace resolved tickets by id. Returns how many were written."""
+    """Insert or replace resolved tickets by id."""
     count = 0
     with Session(engine) as session:
         for item in items:
@@ -302,7 +258,7 @@ def list_history(engine: Engine, limit: int | None = None) -> list[HistoryTicket
         rows = session.exec(query).all()
         return [
             HistoryTicket.model_validate(
-                {**row.model_dump(), "resolved_at": _aware(row.resolved_at)}
+                {**row.model_dump(), "resolved_at": as_utc(row.resolved_at)}
             )
             for row in rows
         ]

@@ -1,9 +1,4 @@
-"""`triage` CLI shell.
-
-Each command lazily imports `triage_hitl.<package>.commands` and calls the function
-with the same name as the command, passing the options as keyword arguments.
-Later tasks own those `commands.py` modules; this file stays unchanged.
-"""
+"""triage CLI: run, seed, simulate, eval, improve."""
 
 from __future__ import annotations
 
@@ -19,22 +14,9 @@ app = typer.Typer(
 
 
 def _dispatch(package: str, command: str, **kwargs: Any) -> None:
-    module_name = f"triage_hitl.{package}.commands"
-    try:
-        module = importlib.import_module(module_name)
-        func = getattr(module, command)
-    except ModuleNotFoundError as exc:
-        # Only a missing commands module (or its package) means "not implemented";
-        # a missing third-party import inside an implemented module must surface.
-        if exc.name not in {module_name, f"triage_hitl.{package}"}:
-            raise
-        func = None
-    except AttributeError:
-        func = None
-    if func is None:
-        typer.echo(f"{command}: not implemented yet", err=False)
-        raise typer.Exit(code=1)
-    func(**kwargs)
+    """Lazy-import `triage_hitl.<package>.commands` so `--help` stays fast."""
+    module = importlib.import_module(f"triage_hitl.{package}.commands")
+    getattr(module, command)(**kwargs)
 
 
 @app.command()

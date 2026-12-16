@@ -1,11 +1,4 @@
-"""Review queue page, decisions, SSE stream, and label export. Logic lives in
-`hitl.service`; these routes only translate HTTP.
-
-    GET  /review                  server-rendered page of pending items
-    GET  /review/stream           SSE: review.created (full item) / review.resolved (ids)
-    POST /review/{id}/decision    form (303 to /review) or JSON (decision JSON)
-    GET  /review/export.jsonl     every decision as a `data/labeled.jsonl` row
-"""
+"""Review queue page, decisions, SSE stream, and label export."""
 
 from __future__ import annotations
 
@@ -42,7 +35,7 @@ TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates"
 templates = Jinja2Templates(
     env=jinja2.Environment(
         loader=jinja2.FileSystemLoader(TEMPLATES_DIR),
-        autoescape=True,  # ticket text is untrusted
+        autoescape=True,
         undefined=jinja2.StrictUndefined,
     )
 )
@@ -73,6 +66,7 @@ class DecisionOut(BaseModel):
 
 @router.get("", response_class=HTMLResponse)
 def review_page(request: Request, service: ServiceDep) -> HTMLResponse:
+    """HTML page listing pending reviews; new ones stream in live over SSE."""
     return templates.TemplateResponse(
         request,
         "review.html",
@@ -86,8 +80,9 @@ def review_page(request: Request, service: ServiceDep) -> HTMLResponse:
 
 @router.get("/stream")
 async def review_stream(service: ServiceDep, bus: BusDep) -> EventSourceResponse:
+    """Server-Sent Events stream of review.created / review.resolved."""
+
     async def events() -> AsyncGenerator[dict[str, str]]:
-        # aclosing: unsubscribe as soon as this generator is closed, not at GC.
         async with aclosing(service.stream(bus)) as stream:
             async for msg in stream:
                 yield {"event": msg.event, "data": msg.data}
@@ -97,6 +92,7 @@ async def review_stream(service: ServiceDep, bus: BusDep) -> EventSourceResponse
 
 @router.get("/export.jsonl")
 def export_labels(service: ServiceDep) -> Response:
+    """Download human decisions as labeled JSONL."""
     return Response(
         service.export_jsonl(),
         media_type="application/x-ndjson",
@@ -105,8 +101,6 @@ def export_labels(service: ServiceDep) -> Response:
 
 
 async def _read_decision(request: Request) -> tuple[DecisionIn, bool]:
-    """Body as `DecisionIn` and whether it came as JSON. Form bodies are parsed by hand
-    (url-encoded only), so no python-multipart dependency is needed."""
     content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
     is_json = content_type == "application/json"
     raw: Any
@@ -119,7 +113,7 @@ async def _read_decision(request: Request) -> tuple[DecisionIn, bool]:
     except ValidationError as exc:
         detail = json.loads(exc.json(include_url=False))
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail=detail) from exc
-    except ValueError as exc:  # bad JSON or bad encoding
+    except ValueError as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
 
 
