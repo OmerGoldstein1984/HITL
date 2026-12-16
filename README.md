@@ -8,6 +8,7 @@
 |---|---|
 | [docs/PROJECT.md](docs/PROJECT.md) | The full write-up: business problem, flow, code map, every term, design trade-offs, results |
 | [docs/project.html](docs/project.html) | A one-page visual overview (open in a browser) |
+| [docs/CODE-GUIDE.md](docs/CODE-GUIDE.md) | How to read the code: reading order, key lines, patterns, interview Q&A, drills |
 | [spec/SPEC.md](spec/SPEC.md) | The original spec and success criteria |
 | [HANDOFF.md](HANDOFF.md) | Current status and open items |
 
